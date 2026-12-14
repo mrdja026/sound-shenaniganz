@@ -154,12 +154,31 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
   const manual = analysis?.manualBpm !== undefined || analysis?.manualKey !== undefined
   const tempoMatch = song.tempoMatch
   const ratio = bpm !== null && referenceBpm !== null && bpm > 0 ? referenceBpm / bpm : null
-  return <article className="analysis-card" aria-label={'Analysis ' + song.name}
+  const [open, setOpen] = useState(true)
+  const working = !analysis || analysis.status === 'analyzing' ||
+    tempoMatch?.status === 'processing' || song.keyMatch?.status === 'processing'
+  const workingLabel = !analysis || analysis.status === 'analyzing'
+    ? 'Analyzing…'
+    : tempoMatch?.status === 'processing'
+      ? 'Matching tempo…'
+      : song.keyMatch?.status === 'processing' ? 'Matching key…' : 'Working…'
+  return <details className="analysis-card" aria-label={'Analysis ' + song.name} open={open}
+    onToggle={event => { if (event.target === event.currentTarget) setOpen(event.currentTarget.open) }}
     style={{ '--analysis-color': song.color } as CSSProperties}>
-    <div className="analysis-song"><i style={{ background: song.color }} /><b>{song.name}</b>
+    <summary className="analysis-song">
+      <i style={{ background: song.color }} />
+      <b title={song.name}>{song.name}</b>
       {isReference && <small className="analysis-reference" aria-label={'Reference song ' + song.name}>
         Reference</small>}
-    </div>
+      {working && <span className="analysis-working">
+        <span className="analysis-spinner" aria-hidden="true" />{workingLabel}</span>}
+      {analysis?.status === 'failed' && <small className="analysis-failed">Failed</small>}
+      {analysis?.status === 'ready' && result &&
+        <small className="analysis-summary">
+          {bpm === null ? 'BPM —' : bpmText(bpm) + ' BPM'} · {key?.label ?? 'Key —'}
+        </small>}
+    </summary>
+    <div className="analysis-body">
     {(!analysis || analysis.status === 'analyzing') &&
       <p className="analysis-status">Analyzing {song.name}…</p>}
     {analysis?.status === 'failed' && <>
@@ -276,7 +295,8 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
     {analysis?.status === 'ready' && result &&
       <KeyMatchSection song={song} stems={stems} reference={referenceSong}
         onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />}
-  </article>
+    </div>
+  </details>
 }
 
 export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
@@ -291,17 +311,29 @@ export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
   onApplyKeyMatch: (plan: KeyMatchPlan) => void
   onRevertKeyMatch: (songId: string) => void
 }) {
+  const [open, setOpen] = useState(true)
   if (!songs.length) return null
   const reference = songs[0]
   const referenceBpm = effectiveBpm(reference.analysis)
-  return <section className="analysis-panel" aria-label="Song analysis">
-    <div className="analysis-title"><small>Song analysis</small>
-      <span>Detected tempo, key and beat grid per source song; correct manually if needed.</span></div>
-    {songs.map(song => <AnalysisCard key={song.id} song={song} analysis={song.analysis}
-      isReference={song.id === reference.id} referenceSong={reference} referenceBpm={referenceBpm}
-      stems={stems}
-      onManualBpm={onManualBpm} onManualKey={onManualKey} onRetry={onRetry}
-      onMatchTempo={onMatchTempo} onRevertTempo={onRevertTempo}
-      onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />)}
-  </section>
+  const working = songs.some(song => !song.analysis || song.analysis.status === 'analyzing' ||
+    song.tempoMatch?.status === 'processing' || song.keyMatch?.status === 'processing')
+  return <details className="analysis-panel" aria-label="Song analysis" open={open}
+    onToggle={event => { if (event.target === event.currentTarget) setOpen(event.currentTarget.open) }}>
+    <summary className="analysis-title">
+      <small>Song analysis</small>
+      {working && <span className="analysis-working">
+        <span className="analysis-spinner" aria-hidden="true" />Working…</span>}
+      <span className="analysis-title-hint">
+        Detected tempo, key and beat grid per source song; correct manually if needed.
+      </span>
+    </summary>
+    <div className="analysis-cards">
+      {songs.map(song => <AnalysisCard key={song.id} song={song} analysis={song.analysis}
+        isReference={song.id === reference.id} referenceSong={reference} referenceBpm={referenceBpm}
+        stems={stems}
+        onManualBpm={onManualBpm} onManualKey={onManualKey} onRetry={onRetry}
+        onMatchTempo={onMatchTempo} onRevertTempo={onRevertTempo}
+        onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />)}
+    </div>
+  </details>
 }

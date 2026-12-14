@@ -143,6 +143,37 @@ test('changing a source song stem membership reanalyzes affected songs', async (
   expect(calls.filter(call => call.startsWith('/api/analyze/tempo'))).toHaveLength(3)
 })
 
+test('analysis panel and song cards are collapsible, open by default, with working indicators', async ({ page }) => {
+  let openGate!: () => void
+  const gate = new Promise<void>(resolve => { openGate = resolve })
+  await page.route('**/api/analyze/**', async route => {
+    await gate
+    const url = new URL(route.request().url())
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify(url.pathname.endsWith('/tempo') ? tempoReply() : keyReply()),
+    })
+  })
+  await page.goto('/')
+  await addStems(page, [wave('vocals.wav', 4)])
+  const panel = page.getByLabel('Song analysis')
+  const card = page.getByLabel('Analysis Song 1')
+  await expect(panel.locator('summary').first().locator('.analysis-working')).toContainText('Working')
+  await expect(card.locator('.analysis-working')).toContainText('Analyzing')
+  openGate()
+  await expect(page.getByLabel('Detected BPM Song 1')).toHaveText('100.0 BPM')
+  await expect(panel.locator('summary').first().locator('.analysis-working')).toHaveCount(0)
+  await expect(card.locator('.analysis-working')).toHaveCount(0)
+  await panel.locator('summary').first().click()
+  await expect(page.getByLabel('Detected BPM Song 1')).toBeHidden()
+  await panel.locator('summary').first().click()
+  await expect(page.getByLabel('Detected BPM Song 1')).toBeVisible()
+  await card.locator('summary').click()
+  await expect(page.getByLabel('Detected BPM Song 1')).toBeHidden()
+  await card.locator('summary').click()
+  await expect(page.getByLabel('Detected BPM Song 1')).toBeVisible()
+})
+
 test('tempo analysis from full mix without Drums is flagged as a lower-confidence estimate', async ({ page }) => {
   const calls: string[] = []
   await page.route('**/api/analyze/**', async route => {

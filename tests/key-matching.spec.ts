@@ -213,6 +213,32 @@ test('key compatibility, shift limits and recommendation scopes follow the match
   expect(result.beyond).toEqual({ kind: 'beyond-limit', nearest: -4 })
 })
 
+test('long song names and key options fit inside the collapsible cards without page overflow', async ({ page }) => {
+  await mockAnalysis(page, ['C major', 'C minor'])
+  await page.goto('/')
+  const longA = '[HQ - FLAC] Dr. Dre - Still Dre ft. Snoop Dogg'
+  const longB = 'Eve - Let Me Blow Ya Mind (Remastered) [Audio HQ]'
+  await addStems(page, [wave('drums.wav', 4), wave('guitar.wav', 4)], longA)
+  await expect(page.getByLabel('Detected key ' + longA)).toHaveText('C major · 8B')
+  await addStems(page, [wave('vocals.wav', 4), wave('bass.wav', 4), wave('drums.wav', 4)], longB)
+  await expect(page.getByLabel('Detected key ' + longB)).toHaveText('C minor · 5A')
+  await expect(page.getByRole('button', { name:
+    `Shift ${longB} Vocals only -3 st to C major` })).toBeVisible()
+  const layout = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('.analysis-card')]
+    const panel = document.querySelector('.analysis-cards')!.getBoundingClientRect()
+    return {
+      pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      cardOverflow: cards.map(card => card.getBoundingClientRect().right - panel.right),
+      buttons: [...document.querySelectorAll('.analysis-action')].map(button =>
+        button.scrollWidth - button.clientWidth),
+    }
+  })
+  expect(layout.pageOverflow).toBeLessThanOrEqual(0)
+  expect(layout.cardOverflow.every(value => value <= 1)).toBe(true)
+  expect(layout.buttons.every(value => value <= 1)).toBe(true)
+})
+
 test('recommended key match shifts whole song except Drums, applies effective audio and reverts', async ({ page }) => {
   await mockAnalysis(page, ['C major', 'C minor'])
   let openGate!: () => void
