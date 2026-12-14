@@ -1,6 +1,6 @@
 # Guitar separation candidates for [#2](https://github.com/mrdja026/sound-shenaniganz/issues/2)
 
-**Test Demucs v4 `htdemucs_6s` first.** The [UVR download manifest](https://github.com/TRvlvr/application_data/blob/main/filelists/download_checks.json) lists the same [checkpoint](https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th) as the upstream [model definition](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/htdemucs_6s.yaml) and [weights index](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/files.txt). This lets us use Demucs directly on Windows without automating the UVR desktop interface.
+**Use Demucs v4 `htdemucs_6s` as the proof-of-concept default.** The [UVR download manifest](https://github.com/TRvlvr/application_data/blob/main/filelists/download_checks.json) lists the same [checkpoint](https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th) as the upstream [model definition](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/htdemucs_6s.yaml) and [weights index](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/files.txt). This lets us use Demucs directly on Windows without automating the UVR desktop interface.
 
 The [Demucs release notes](https://github.com/facebookresearch/demucs/blob/main/docs/release.md) list drums, bass, other, vocals, guitar and piano. Retain piano separately during evaluation so a listener can check whether guitar notes end up there or in other. The [authors](https://github.com/facebookresearch/demucs#readme) describe the model as experimental and flag piano bleed and artifacts. Compare sparse and dense sections of each source song, listening for lost guitar attacks, interrupted sustain and vocals or cymbals leaking into guitar. File presence alone cannot settle the default.
 
@@ -32,14 +32,15 @@ On native Windows with RTX 4080 SUPER and driver 617.42, the first 10-second mon
 
 ### Full songs on the same GPU
 
-Both inputs were 48 kHz stereo MP3s. Each ran in a separate process, one at a time, with the same timing boundaries as the tone. The last column gives peak PyTorch allocation and reservation in MiB.
+All three inputs were 48 kHz stereo MP3s. Each ran in a separate process, one at a time, with the same timing boundaries as the tone. The last column gives peak PyTorch allocation and reservation in MiB.
 
 | Source song | Duration (s) | Processing (s) | Frames per stem | Allocated / reserved |
 | --- | ---: | ---: | ---: | ---: |
 | Sisqo - Thong Song [Explicit Remix] (feat. Foxy Brown) | 255.002 | 4.906 | 11,245,569 | 619.35 / 896 |
 | Woke Up This Morning | 249.240 | 4.955 | 10,991,484 | 619.35 / 896 |
+| Gimme Shelter | 292.080 | 5.677 | 12,880,728 | 619.35 / 896 |
 
-All twelve WAVs matched independent FFmpeg decodes at 44.1 kHz in frame count. Each contained two channels, finite samples and nonzero signal. The local reports and full stems are in `media/sisqo/` and `media/woke/`. No outputs were missing.
+All eighteen WAVs matched independent FFmpeg decodes at 44.1 kHz in frame count. Each contained two channels, finite samples and nonzero signal. The local reports and full stems are in `media/sisqo/`, `media/woke/` and `media/Gimme Shelter/stems/`. No outputs were missing.
 
 Whole-song RMS levels in dBFS (unit amplitude reference, both channels combined) help distinguish quiet stems from empty files.
 
@@ -47,8 +48,9 @@ Whole-song RMS levels in dBFS (unit amplitude reference, both channels combined)
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Thong Song remix | -16.27 | -15.96 | -16.38 | -27.84 | -26.07 | -44.85 |
 | Woke Up This Morning | -20.57 | -15.99 | -18.09 | -28.23 | -32.85 | -42.04 |
+| Gimme Shelter | -16.73 | -14.30 | -20.19 | -16.55 | -25.95 | -57.46 |
 
-**Playback caution.** The remix drums and vocals peaked at 1.380 and 1.456 respectively. Woke Up This Morning drums peaked at 1.229. Float WAVs preserve those samples. Playback or integer conversion at unity gain can clip.
+**Playback caution.** The remix drums and vocals peaked at 1.380 and 1.456 respectively. Woke Up This Morning drums peaked at 1.229. Gimme Shelter drums, vocals and guitar peaked at 1.241, 1.220 and 1.025 respectively. Float WAVs preserve those samples. Playback or integer conversion at unity gain can clip.
 
 ### Listening check
 
@@ -56,5 +58,10 @@ Local audition copies `media/sisqo-listen.wav` and `media/woke-listen.wav` use t
 
 - The first excerpts begin at 2:55 in the remix and 2:50 in Woke Up This Morning, near each guitar stem's highest-energy five-second window.
 - Both second excerpts begin at 0:45. In Woke Up This Morning, guitar drops from -21.7 to -49.0 dBFS across these excerpts while other rises from -72.7 to -31.1. Listen for whether the instrumentation actually changes or the model moves guitar into other.
+- The Gimme Shelter comparison in `media/Gimme Shelter/listen.wav` follows the same sequence and gain, using passages at 2:10 and 0:15.
 
-**Default pending.** These measurements establish throughput and output completeness. A listener still needs to assess the five requested stems for bleed, artifacts and usefulness, particularly whether the guitar track captures recognizable guitar attacks and sustain. If neither recording has clear guitar in the source, add a known guitar-led recording before deciding.
+### Decision for #2
+
+The listener rated the first two comparisons acceptable for the proof of concept at the quality of the downloaded MP3s. This was an overall assessment. No individual bleed or artifact ratings were supplied. Gimme Shelter received technical checks only. Its guitar stem measured about 11 dB louder in RMS than those of the first two songs, which makes it useful for further listening but cannot establish isolation quality.
+
+Use `htdemucs_6s` because the listener accepted the results, it produced all five requested stems in one pass on every song and each run took under six seconds on the target GPU. Keep piano separate and warn that a present stem can still be quiet or contain other instruments.
