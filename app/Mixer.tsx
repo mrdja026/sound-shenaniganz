@@ -117,7 +117,7 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
   }
   return <><div className="song-management" aria-label="Song alignment">
     {songs.map(song => <div className="song-alignment" key={song.name} style={{ color: song.color }}>
-      <button disabled={loading} aria-label={'Manage ' + song.name} onClick={() => manage(song)}>{song.name}</button>
+      <button disabled={loading} title={song.name} aria-label={'Manage ' + song.name} onClick={() => manage(song)}><span>{song.name}</span></button>
       <span aria-label={'Offset ' + song.name}>{(drag?.song === song ? preview ?? song.offset : song.offset).toFixed(2)} s</span>
       <div className="drag-track">
         <button disabled={loading} className="drag-song" aria-label={'Drag ' + song.name}

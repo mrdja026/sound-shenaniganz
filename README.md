@@ -21,7 +21,7 @@ The Vite server sends the song to the local Python process using temporary stora
 
 ## Mix songs
 
-Choose **Add folder** for a directory of WAVs. Each directory containing WAVs becomes a source song. Choose **Add stems** or drop individual WAVs to bring them in together as a new song. Click a colored song name to assign a stem to an existing song, name a new one or correct its sound group. Check the box to rename the song for all its stems.
+Choose **Add folder** for a directory of WAVs. Each directory containing WAVs becomes a source song. Choose **Add stems** or drop individual WAVs, then enter the source song name to bring them in together as a new song. Click a colored song name to assign a stem to an existing song, name a new one or correct its sound group. Check the box to rename the song for all its stems.
 
 The timeline groups matching sounds together. Each source song has a consistent color. Use **M** to mute and **S** to solo. While any solos are active, only soloed stems play, including any you previously muted. **Clear solos** returns to the mute settings. Each slider ranges from silence to 150% with 100% at unity gain. Start with low speaker volume because the mix can clip.
 

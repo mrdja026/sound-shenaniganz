@@ -22,6 +22,8 @@ function App() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
   const [separating, setSeparating] = useState(false)
+  const [pendingFiles, setPendingFiles] = useState<File[]>([])
+  const [importName, setImportName] = useState('')
   const [position, setPosition] = useState(0)
   const [playing, setPlaying] = useState(false)
   const duration = transport.current?.duration ?? 0
@@ -128,14 +130,39 @@ function App() {
     refresh()
   }
 
+  function importIndividual(files: File[]) {
+    if (!files.length) return
+    const first = files[0].name.replace(/\.wav$/i, '')
+    const prefix = first.match(/^(.+?)\s*[-_–—]\s*(?:vocals|drums|bass|guitar|piano|other)$/i)?.[1]
+    setImportName(prefix ?? '')
+    setPendingFiles(files)
+  }
+
   return <main className={playing ? 'playing' : ''} onDragOver={e => e.preventDefault()} onDrop={e => {
     e.preventDefault()
-    if (!separating) void add(Array.from(e.dataTransfer.files))
+    if (!separating) importIndividual(Array.from(e.dataTransfer.files))
   }}>
     <input hidden type="file" accept=".wav" multiple ref={input} onChange={e => {
-      void add(Array.from(e.target.files ?? []))
+      importIndividual(Array.from(e.target.files ?? []))
       e.target.value = ''
     }} />
+    {pendingFiles.length > 0 && <dialog ref={node => { if (node && !node.open) node.showModal() }}
+      aria-label="Name source song" onCancel={() => setPendingFiles([])}>
+      <form onSubmit={event => {
+        event.preventDefault()
+        const name = importName.trim()
+        if (!name) return
+        const files = pendingFiles
+        setPendingFiles([])
+        void add(files, name)
+      }}>
+        <h2>Name this song</h2>
+        <p>Enter the source song name for these stems.</p>
+        <label>Song name<input autoFocus required value={importName} onChange={event => setImportName(event.target.value)} /></label>
+        <footer><button type="button" onClick={() => setPendingFiles([])}>Cancel</button>
+          <button className="import" disabled={!importName.trim()}>Add stems</button></footer>
+      </form>
+    </dialog>}
     <input hidden type="file" aria-label="Stem folder" ref={node => {
       folder.current = node
       if (node) node.webkitdirectory = true

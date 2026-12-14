@@ -138,6 +138,7 @@ header { min-height: 86px; gap: 12px }
 .song-management { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px }
 .song-alignment { flex: 1 1 260px; min-width: 0; display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--edge); border-radius: 12px }
 .song-alignment > button { justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.song-alignment > button span { color: inherit; font: inherit; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .song-alignment span { font: 11px var(--mono); color: var(--text) }
 .drag-track { position: relative; grid-column: 1 / -1; height: 24px; margin: 0 12px; border-bottom: 2px solid #ffffff26 }
 .song-alignment .drag-song { position: absolute; top: 0; transform: translateX(-50%); touch-action: none; border-radius: 6px; width: 28px; height: 24px; background: currentColor; color: inherit; cursor: ew-resize; background: color-mix(in srgb,currentColor 20%,#161627); border: 1px solid currentColor }
