@@ -9,10 +9,13 @@ import { Mixer, newSong, soundOf, type Stem, type Song } from './Mixer'
 import { Separation } from './Separation'
 import { Meter } from './meter'
 import { renderMix } from './export'
+import { AnalysisPanel } from './AnalysisPanel'
+import { requestSongAnalysis, songFingerprint, type KeyInfo, type SongAnalysis } from './analysis'
 import './style.css'
 
 const digits = (n: number) => String(Math.floor(n)).padStart(2, '0')
 const clock = (s: number) => digits(s / 60) + ':' + digits(s % 60)
+let stemSerial = 0
 
 function App() {
   const input = useRef<HTMLInputElement>(null)
@@ -33,8 +36,12 @@ function App() {
   const [clipped, setClipped] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [activity, setActivity] = useState<string[]>([])
+  const [analysisTick, setAnalysisTick] = useState(0)
+  const stemsRef = useRef<Stem[]>([])
+  const analysisBusy = useRef(false)
   const duration = transport.current?.duration ?? 0
-  const songs = useMemo(() => [...new Set(stems.map(stem => stem.song))], [stems])
+  const songs = useMemo(() =>
+    [...new Map(stems.map(stem => [stem.song.id, stem.song])).values()], [stems])
 
   function refresh() {
     setPosition(transport.current?.position ?? 0)
@@ -53,8 +60,9 @@ function App() {
   }, [playing])
 
   function update(next: Stem[]) {
+    const current = stemsRef.current
     const old = transport.current
-    const changed = stems.length !== next.length || stems.some((stem, i) =>
+    const changed = current.length !== next.length || current.some((stem, i) =>
       stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset)
     if (changed && audio.current) {
       playbackRequest.current++
@@ -67,7 +75,81 @@ function App() {
       if (playing && position < transport.current.duration) transport.current.play()
       refresh()
     } else old?.setMix(next)
+    stemsRef.current = next
     setStems(next)
+  }
+
+  useEffect(() => {
+    if (analysisBusy.current) return
+    const current = stemsRef.current
+    if (!current.length) return
+    const songMap = new Map<string, Song>()
+    for (const stem of current) {
+      if (!songMap.has(stem.song.id)) songMap.set(stem.song.id, stem.song)
+    }
+    for (const song of songMap.values()) {
+      const fingerprint = songFingerprint(current, song)
+      if (song.analysis?.fingerprint === fingerprint) continue
+      analysisBusy.current = true
+      const songStems = current.filter(stem => stem.song.id === song.id)
+      const analyzing = { ...song, analysis: { status: 'analyzing', fingerprint } as SongAnalysis }
+      update(current.map(stem => stem.song.id === song.id ? { ...stem, song: analyzing } : stem))
+      void requestSongAnalysis(songStems).then(result => {
+        const latest = stemsRef.current
+        const latestSong = latest.find(stem => stem.song.id === song.id)?.song
+        if (!latestSong || songFingerprint(latest, latestSong) !== fingerprint) return
+        const analysis: SongAnalysis = { status: 'ready', fingerprint, result }
+        const updated = { ...latestSong, analysis }
+        update(latest.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem))
+      }).catch(error => {
+        const latest = stemsRef.current
+        const latestSong = latest.find(stem => stem.song.id === song.id)?.song
+        if (!latestSong || songFingerprint(latest, latestSong) !== fingerprint) return
+        const message = error instanceof Error ? error.message : String(error)
+        const analysis: SongAnalysis = { status: 'failed', fingerprint, error: message }
+        const updated = { ...latestSong, analysis }
+        setActivity(log => ['Analysis failed for ' + latestSong.name + ': ' + message, ...log])
+        update(latest.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem))
+      }).finally(() => {
+        analysisBusy.current = false
+        setAnalysisTick(value => value + 1)
+      })
+      return
+    }
+  }, [stems, analysisTick])
+
+  function changeAnalysis(songId: string, change: (analysis: SongAnalysis) => SongAnalysis) {
+    const current = stemsRef.current
+    const song = current.find(stem => stem.song.id === songId)?.song
+    if (!song?.analysis) return
+    const updated = { ...song, analysis: change(song.analysis) }
+    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
+  }
+
+  function setManualBpm(songId: string, value: number | undefined) {
+    changeAnalysis(songId, analysis => {
+      const next = { ...analysis }
+      if (value === undefined) delete next.manualBpm
+      else next.manualBpm = value
+      return next
+    })
+  }
+
+  function setManualKey(songId: string, value: KeyInfo | undefined) {
+    changeAnalysis(songId, analysis => {
+      const next = { ...analysis }
+      if (value === undefined) delete next.manualKey
+      else next.manualKey = value
+      return next
+    })
+  }
+
+  function retryAnalysis(songId: string) {
+    const current = stemsRef.current
+    const song = current.find(stem => stem.song.id === songId)?.song
+    if (!song) return
+    const updated = { ...song, analysis: undefined }
+    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
   }
 
   async function add(files: File[], sourceName?: string) {
@@ -76,7 +158,7 @@ function App() {
     playbackRequest.current++
     transport.current?.pause()
     refresh()
-    const next = [...stems]
+    const added: Stem[] = []
     const available = [...songs]
     const imported = new Map<string, Song>()
     const invalid = []
@@ -100,15 +182,21 @@ function App() {
             available.push(song)
             imported.set(key, song)
           }
-          next.push({ name: file.name, buffer, song, sound: soundOf(file.name, next), volume: 1, muted: false, solo: false })
+          added.push({
+            id: 'stem-' + (++stemSerial), name: file.name, buffer, song,
+            sound: soundOf(file.name, [...stemsRef.current, ...added]),
+            volume: 1, muted: false, solo: false,
+          })
         } catch {
           invalid.push(file.name)
         }
       }
       if (invalid.length) setError('Could not open as WAV: ' + invalid.join(', '))
-      if (next.length > stems.length) {
+      if (added.length) {
+        const next = [...stemsRef.current, ...added]
         transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current.input)
         transport.current.setMix(next)
+        stemsRef.current = next
         setStems(next)
         refresh()
       }
@@ -245,12 +333,12 @@ function App() {
         {exporting ? 'Exporting…' : 'Export WAV'}
       </button>
       <div className="legend" aria-label="Source songs">
-        {songs.map(song => <span key={song.name} title={song.name} style={{ color: song.color }}>{song.name}</span>)}
+        {songs.map(song => <span key={song.id} title={song.name} style={{ color: song.color }}>{song.name}</span>)}
       </div>
       <div className="count"><Layers3 size={16} /><small>{stems.length} {stems.length === 1 ? 'stem' : 'stems'}</small></div>
       {duration > 0 && <div className="progress" aria-hidden="true" style={{ transform: 'scaleX(' + position / duration + ')' }} />}
     </section>
-    {activity.length > 0 && <details open className="activity"><summary>Export activity</summary>
+    {activity.length > 0 && <details open className="activity"><summary>Activity</summary>
       <ul>{activity.map((message, index) => <li key={index}>{message}</li>)}</ul>
     </details>}
     {error && <p role="alert">{error}</p>}
@@ -260,9 +348,12 @@ function App() {
       <Orbit id="record" />
       <strong>Drop WAV stems here</strong>
       <span>or click to select files from your computer</span>
-    </button> :
-    <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
-      clock={clock} loading={!!loading || separating} />}
+    </button> : <>
+      <AnalysisPanel songs={songs} onManualBpm={setManualBpm} onManualKey={setManualKey}
+        onRetry={retryAnalysis} />
+      <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
+        clock={clock} loading={!!loading || separating} />
+    </>}
   </main>
 }
 

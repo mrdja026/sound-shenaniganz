@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react'
 import { AudioWaveform, Drum, Guitar, MicVocal, Pencil, Piano, Waves, Cable } from 'lucide-react'
+import type { SongAnalysis } from './analysis'
 import { level, type Mix } from './transport'
 import { Waveform } from './Waveform'
 
 const colors = ['#ff855f', '#7ad9bb', '#ac97fa', '#f9ce81', '#91bdf3', '#f398b7']
 const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
 const icons = new Map(Object.entries({ Vocals: MicVocal, Drums: Drum, Bass: Waves, Guitar, Piano, Other: Cable }))
+let songSerial = 0
 
-export type Song = { name: string, color: string, offset: number }
-export type Stem = Mix & { name: string, buffer: AudioBuffer, song: Song, sound: string }
+export type Song = { id: string, name: string, color: string, offset: number, analysis?: SongAnalysis }
+export type Stem = Mix & { id: string, name: string, buffer: AudioBuffer, song: Song, sound: string }
 
 export function newSong(songs: Song[], name: string): Song {
   const used = new Set(songs.map(song => song.color))
@@ -19,7 +21,7 @@ export function newSong(songs: Song[], name: string): Song {
   }
   let label = name
   for (let i = 2; songs.some(song => song.name === label); i++) label = name + ' (' + i + ')'
-  return { name: label, color, offset: 0 }
+  return { id: 'song-' + (++songSerial), name: label, color, offset: 0 }
 }
 
 export function soundOf(name: string, stems: Stem[]) {
