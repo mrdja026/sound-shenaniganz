@@ -1,3 +1,4 @@
+import { wave } from './wave'
 import { expect, test } from '@playwright/test'
 
 test('both channels land on the same frames across a pause, resume and live seek', async ({ page }) => {
@@ -33,28 +34,9 @@ test('both channels land on the same frames across a pause, resume and live seek
   expect(frames).toEqual([[4096, 12288, 20480], [4096, 12288, 20480]])
 })
 
-function wave(name: string, seconds: number) {
-  const size = 8000 * seconds * 2
-  const buffer = Buffer.alloc(44 + size)
-  buffer.write('RIFF')
-  buffer.writeUInt32LE(size + 36, 4)
-  buffer.write('WAVEfmt ', 8)
-  buffer.writeUInt32LE(16, 16)
-  buffer.writeUInt16LE(1, 20)
-  buffer.writeUInt16LE(1, 22)
-  buffer.writeUInt32LE(8000, 24)
-  buffer.writeUInt32LE(16000, 28)
-  buffer.writeUInt16LE(2, 32)
-  buffer.writeUInt16LE(16, 34)
-  buffer.write('data', 36)
-  buffer.writeUInt32LE(size, 40)
-  for (let i = 44; i < buffer.length; i += 2) buffer.writeInt16LE(8000 * Math.sin(i / 10), i)
-  return { name, mimeType: 'audio/wav', buffer }
-}
-
 test('select labeled WAVs and control the shared playhead past the shorter stem', async ({ page }) => {
   await page.goto('/')
-  const input = page.locator('input[type=file]')
+  const input = page.locator('input[type=file][multiple]')
   await expect(input).toHaveCount(1, { timeout: 2000 })
   await input.setInputFiles([wave('guitar.wav', 8), wave('bass.wav', 2)])
   for (const name of ['guitar.wav', 'bass.wav']) {
@@ -85,7 +67,7 @@ test('select labeled WAVs and control the shared playhead past the shorter stem'
 
 test('finishes at the longest stem and resets when new material is added', async ({ page }) => {
   await page.goto('/')
-  const input = page.locator('input[type=file]')
+  const input = page.locator('input[type=file][multiple]')
   await input.setInputFiles([wave('short.wav', 1), wave('second.wav', 2)])
   const seek = page.getByRole('slider')
   const play = page.getByRole('button', { name: 'Play', exact: true })
@@ -116,7 +98,7 @@ test('adding a stem cancels playback waiting for the audio device', async ({ pag
     }
   })
   await page.goto('/')
-  const input = page.locator('input[type=file]')
+  const input = page.locator('input[type=file][multiple]')
   await input.setInputFiles(wave('one.wav', 5))
   await page.getByRole('button', { name: 'Play', exact: true }).click()
   await input.setInputFiles(wave('two.wav', 5))

@@ -50,3 +50,16 @@ input::-webkit-slider-thumb { appearance: none; width: 1px; height: 1px }
   .label { font-size: 14px }
   .count { font-size: 10px }
 }
+
+.separation { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; gap: 20px; align-items: center; padding: 18px 0; border-bottom: 1px solid var(--line) }
+.separation > div { display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 8px 14px }
+.separation small { grid-column: 1 / -1 }
+.separation div button { border: 1px solid #454948; background: #1a1c1b; padding: 10px 14px; border-radius: 6px }
+.separation div button:hover { border-color: var(--accent) }
+.separation span { font-size: 14px; color: #c3c8c5; overflow-wrap: anywhere }
+@media (max-width: 940px) {
+  .separation { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
+  .separation > div { grid-template-columns: 1fr; align-self: start }
+  .separation > .import { grid-column: 1 / -1 }
+  .separation div button { padding: 9px 4px; font-size: 13px; gap: 5px }
+}

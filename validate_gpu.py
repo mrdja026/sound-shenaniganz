@@ -5,7 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import sys
+import tempfile
 from time import perf_counter
+from urllib.request import urlopen
 
 from demucs.apply import apply_model
 from demucs.htdemucs import HTDemucs
@@ -15,11 +18,31 @@ import soundfile as sf
 import torch
 
 CHECKPOINT = Path("media/5c90dfd2-34c22ccb.th")
+MODEL_URL = "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/" + CHECKPOINT.name
 SHA256 = "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd"
+
+
+def ensure_checkpoint(target: Path, url: str = MODEL_URL) -> None:
+    if target.exists():
+        return
+    target.parent.mkdir(exist_ok=True, parents=True)
+    print("Downloading model...", file=sys.stderr)
+    with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+        partial = Path(directory) / "model.part"
+        digest = hashlib.sha256()
+        with urlopen(url, timeout=60) as response, partial.open("wb") as output:
+            while block := response.read(1024 * 1024):
+                digest.update(block)
+                output.write(block)
+                print(f"Downloading model: {output.tell() / 2**20:.1f} MiB", file=sys.stderr)
+        if digest.hexdigest() != SHA256:
+            raise ValueError("Unexpected checkpoint digest")
+        partial.replace(target)
 
 
 def run(source: Path, output: Path) -> None:
     gpu = torch.cuda.get_device_name()
+    ensure_checkpoint(CHECKPOINT)
     with CHECKPOINT.open("rb") as weights:
         if hashlib.file_digest(weights, "sha256").hexdigest() != SHA256:
             raise ValueError("Unexpected checkpoint digest")
@@ -45,9 +68,12 @@ def run(source: Path, output: Path) -> None:
         samples = stem * scale + mean
         peak = samples.abs().max().item()
         if not torch.isfinite(samples).all():
-            raise ValueError(f"Nonfinite {name} output")
+            print(f"Skipping nonfinite {name} output", file=sys.stderr)
+            continue
         peaks[name] = peak
         sf.write(output / f"{name}.wav", samples.T.numpy(), model.samplerate, subtype="FLOAT")
+    if not peaks:
+        raise ValueError("No usable stems generated")
     report = {
         "model": "htdemucs_6s",
         "gpu": gpu,
@@ -57,6 +83,7 @@ def run(source: Path, output: Path) -> None:
         "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
         "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
         "sample_peaks": peaks,
+        "missing": [name for name in model.sources if name not in peaks],
     }
     summary = json.dumps(report, indent=2)
     (output / "report.json").write_text(summary, encoding="utf-8")

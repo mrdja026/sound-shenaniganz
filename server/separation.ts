@@ -1,0 +1,89 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { pipeline } from 'node:stream/promises'
+import type { Connect } from 'vite'
+
+const jobs = new Map<string, string>()
+const isStem = (name: string) => /^[a-z]+\.wav$/.test(name)
+let busy = false
+
+async function cleanup(id: string) {
+  const dir = jobs.get(id)
+  if (!dir) return
+  jobs.delete(id)
+  await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+    .catch(error => console.error('Temporary audio cleanup failed', error))
+}
+
+function separate(source: string, output: string, update: (text: string) => void) {
+  return new Promise<void>((done, fail) => {
+    const python = resolve('media/bench-env/Scripts/python.exe')
+    const child = spawn(python, ['-u', 'validate_gpu.py', source, output], {
+      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
+    })
+    child.on('error', () => fail(new Error('Check the Python environment in media/bench-env.')))
+    child.stdout.resume()
+    let detail = ''
+    createInterface({ input: child.stderr }).on('line', line => {
+      const percent = line.match(/(\d+%)\|/)
+      if (line.startsWith('Downloading ')) update(line)
+      else if (percent) update('Separating song ' + percent[1])
+      else if (line.trim()) detail = line
+    })
+    child.on('close', code => code === 0 ? done() : fail(new Error(detail || 'Separation failed. Check the source file and CUDA.')))
+  })
+}
+
+export const separation: Connect.NextHandleFunction = async (req, res) => {
+  // Only the local app can submit audio or retrieve temporary files.
+  if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '') ||
+      req.headers['x-stem-request'] !== '1' ||
+      (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
+    res.writeHead(403).end()
+    return
+  }
+  res.setHeader('Cache-Control', 'no-store')
+  const [, id, file] = (req.url ?? '').split('/')
+  if (req.method !== 'POST') {
+    const dir = jobs.get(id)
+    if (!dir) return void res.writeHead(404).end()
+    if (req.method === 'DELETE') {
+      await cleanup(id)
+      res.writeHead(204).end()
+    } else if (req.method === 'GET' && isStem(file)) {
+      res.setHeader('Content-Type', 'audio/wav')
+      await pipeline(createReadStream(join(dir, 'stems', file)), res).catch(() => res.destroy())
+    } else res.writeHead(400).end()
+    return
+  }
+  if (!['wav', 'flac', 'mp3'].includes(id)) return void res.writeHead(400).end()
+  if (busy) return void res.writeHead(409).end('Another song is being separated.')
+  busy = true
+  const token = randomUUID()
+  try {
+    const dir = await mkdtemp(join(tmpdir(), 'shenaniganz-'))
+    jobs.set(token, dir)
+    const source = join(dir, 'source.' + id)
+    const output = join(dir, 'stems')
+    await pipeline(req, createWriteStream(source))
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+    const send = (event: object) => res.write(JSON.stringify(event) + '\n')
+    send({ status: 'Preparing GPU' })
+    await separate(source, output, status => send({ status }))
+    const files = (await readdir(output)).filter(isStem)
+    if (!files.length) throw new Error('No stems were generated.')
+    send({ token, files })
+    setTimeout(() => void cleanup(token), 30 * 60 * 1000).unref()
+  } catch (error) {
+    res.write(JSON.stringify({ error: String(error) }) + '\n')
+    await cleanup(token)
+  } finally {
+    res.end()
+    busy = false
+  }
+}

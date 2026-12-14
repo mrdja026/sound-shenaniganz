@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { AudioLines, FolderOpen, Pause, Play, SkipBack, Upload } from 'lucide-react'
 import { Transport } from './transport'
 import { Waveform } from './Waveform'
+import { Separation } from './Separation'
 import './style.css'
 
 const colors = ['#ff855f', '#f9ce81', '#ac97fa', '#7ad9bb', '#91bdf3', '#f398b7']
@@ -20,6 +21,7 @@ function App() {
   const [stems, setStems] = useState<Stem[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
+  const [separating, setSeparating] = useState(false)
   const [position, setPosition] = useState(0)
   const [playing, setPlaying] = useState(false)
   const duration = transport.current?.duration ?? 0
@@ -97,7 +99,7 @@ function App() {
 
   return <main onDragOver={e => e.preventDefault()} onDrop={e => {
     e.preventDefault()
-    void add(Array.from(e.dataTransfer.files))
+    if (!separating) void add(Array.from(e.dataTransfer.files))
   }}>
     <input hidden type="file" accept=".wav" multiple ref={input} onChange={e => {
       void add(Array.from(e.target.files ?? []))
@@ -105,10 +107,11 @@ function App() {
     }} />
     <header>
       <div className="brand"><AudioLines size={34} strokeWidth={3} />Sound Shenaniganz</div>
-      <button className="import" disabled={!!loading} onClick={() => input.current?.click()}>
+      <button className="import" disabled={!!loading || separating} onClick={() => input.current?.click()}>
         <FolderOpen size={18} /> Add stems
       </button>
     </header>
+    <Separation busy={separating || !!loading} setBusy={setSeparating} add={add} />
     <section className="transport" aria-label="Playback">
       <button aria-label="Return to start" disabled={!duration || !!loading} onClick={() => seek(0)}>
         <SkipBack fill="currentColor" size={19} />
@@ -121,8 +124,8 @@ function App() {
       <small className="count">{stems.length} {stems.length === 1 ? 'stem' : 'stems'}</small>
     </section>
     {error && <p role="alert">{error}</p>}
-    {loading && <p role="status">Opening {loading}…</p>}
-    {!duration ? <button className="empty" disabled={!!loading} onClick={() => input.current?.click()}>
+    {loading && !separating && <p role="status">Opening {loading}…</p>}
+    {!duration ? <button className="empty" disabled={!!loading || separating} onClick={() => input.current?.click()}>
       <Upload size={34} /><strong>Drop WAV stems here</strong>
       <span>or click to select files from your computer</span>
     </button> :
