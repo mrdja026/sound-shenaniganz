@@ -1,12 +1,25 @@
 {
   "name": "sound-shenaniganz",
+  "version": "0.1.0",
+  "description": "Local stem separation and mixing",
+  "author": "Sound Shenaniganz",
   "private": true,
   "type": "module",
+  "main": "desktop/main.cjs",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "tsc && vite build",
     "typecheck": "tsc",
-    "test": "playwright test"
+    "test": "playwright test",
+    "desktop:processor": "node scripts/build-processor.mjs",
+    "desktop:bundle": "npm run build && esbuild desktop/server.ts --bundle --platform=node --format=cjs --outfile=desktop/server.cjs",
+    "desktop:test": "node scripts/desktop-smoke.cjs",
+    "desktop:test-processor": "node scripts/desktop-smoke.cjs --processor",
+    "desktop:test-packaged": "node scripts/desktop-smoke.cjs --packaged",
+    "desktop:test-packaged-gpu": "node scripts/desktop-smoke.cjs --packaged --gpu",
+    "desktop:start": "npm run desktop:bundle && electron .",
+    "desktop:package": "npm run desktop:bundle && electron-builder --dir",
+    "desktop:installer": "npm run desktop:bundle && electron-builder"
   },
   "dependencies": {
     "@fontsource-variable/space-grotesk": "^5.3.1",
@@ -20,7 +33,45 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "typescript": "~5.9.3",
     "vite": "^7.3.0"
+  },
+  "build": {
+    "appId": "app.soundshenaniganz.desktop",
+    "productName": "Sound Shenaniganz",
+    "directories": {
+      "output": "media/desktop-release"
+    },
+    "files": [
+      "desktop/main.cjs",
+      "desktop/server.cjs",
+      "app/dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "media/desktop-build/processor",
+        "to": "processor"
+      },
+      {
+        "from": "media/desktop-ffmpeg",
+        "to": "ffmpeg"
+      },
+      {
+        "from": "media/5c90dfd2-34c22ccb.th",
+        "to": "5c90dfd2-34c22ccb.th"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "signAndEditExecutable": false
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.music"
+    }
   }
 }

@@ -53,3 +53,4 @@ htmlcov/
 /app/dist/
 /test-results/
 /playwright-report/
+/desktop/server.cjs
