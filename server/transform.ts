@@ -1,22 +1,19 @@
-import { spawn } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Connect } from 'vite'
-import { python } from './python'
+import { startProcessor } from './python'
 
 const MAX_BODY = 512 * 1024 * 1024
 
 function runTransform(source: string, destination: string, stretchRatio: number,
   semitones: number, targetFrames: number | undefined) {
   return new Promise<void>((done, fail) => {
-    const args = ['-u', 'transform_audio.py', source, destination,
+    const args = [source, destination,
       '--stretch-ratio', String(stretchRatio), '--semitones', String(semitones)]
     if (targetFrames !== undefined) args.push('--target-frames', String(targetFrames))
-    const child = spawn(python, args, {
-      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
-    })
+    const child = startProcessor('transform', 'transform_audio.py', args)
     child.on('error', () => fail(new Error('Check the Python environment in media/bench-env.')))
     child.stdout.resume()
     let detail = ''

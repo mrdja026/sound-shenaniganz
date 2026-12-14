@@ -2,6 +2,8 @@
 
 Sound Shenaniganz is a local Windows app for separating songs into stems, combining multiple songs on a shared timeline, and exporting the mix.
 
+For the Electron desktop build and installer, see [Desktop builds](docs/desktop.md).
+
 ## Install on Windows or Apple Silicon Mac
 
 Install these host tools first:

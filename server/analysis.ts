@@ -1,21 +1,18 @@
-import { spawn } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Connect } from 'vite'
-import { python } from './python'
+import { startProcessor } from './python'
 
 const MAX_BODY = 256 * 1024 * 1024
 const stub = process.env.SHENANIGANZ_ANALYSIS_STUB === '1'
 
 function analyze(mode: 'tempo' | 'key', source: string, fallback: boolean) {
   return new Promise<string>((done, fail) => {
-    const args = ['-u', 'analyze_audio.py', mode, source]
+    const args = [mode, source]
     if (fallback) args.push('--fallback')
-    const child = spawn(python, args, {
-      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
-    })
+    const child = startProcessor('analysis', 'analyze_audio.py', args)
     child.on('error', () => fail(new Error('Check the Python environment in media/bench-env.')))
     let output = ''
     let detail = ''

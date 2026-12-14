@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
@@ -7,7 +6,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pipeline } from 'node:stream/promises'
 import type { Connect } from 'vite'
-import { python } from './python'
+import { startProcessor } from './python'
 
 const jobs = new Map<string, string>()
 const isStem = (name: string) => /^[a-z]+\.wav$/.test(name)
@@ -23,10 +22,8 @@ async function cleanup(id: string) {
 
 function separate(source: string, output: string, update: (text: string) => void) {
   return new Promise<void>((done, fail) => {
-    const child = spawn(python, ['-u', 'validate_gpu.py', source, output,
-      '--device', process.env.SHENANIGANZ_DEVICE || 'auto'], {
-      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
-    })
+    const child = startProcessor('separation', 'validate_gpu.py', [source, output,
+      '--device', process.env.SHENANIGANZ_DEVICE || 'auto'])
     child.on('error', () => fail(new Error('Check the Python environment in media/bench-env.')))
     child.stdout.resume()
     let detail = ''
