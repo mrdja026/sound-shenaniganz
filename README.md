@@ -2,14 +2,13 @@
 
 Sound Shenaniganz is a local Windows app for separating songs into stems, combining multiple songs on a shared timeline, and exporting the mix.
 
-## Install on Windows
+## Install on Windows or Apple Silicon Mac
 
 Install these host tools first:
 
 - Node.js 22 or newer and npm
 - Python 3.12
 - FFmpeg, with both `ffmpeg` and `ffprobe` on PATH
-- NVIDIA driver with CUDA support
 - Desktop Chrome or Edge
 
 In PowerShell, from the repository root, install the JavaScript dependencies and start the app:
@@ -21,20 +20,30 @@ npm run dev
 
 Keep this terminal open and visit the local URL Vite prints. The separation service runs in the Vite development server. The production static build does not include this local processing service.
 
-### Set up GPU separation
+### Set up local processing
 
-Create a Python environment and install PyTorch with CUDA 11.8 support, Demucs, and audio dependencies:
+Create a Python 3.12 environment and install dependencies. On Windows with a supported NVIDIA GPU, install the CUDA build of PyTorch:
 
 ```powershell
 python -m venv media/bench-env
 $python = "media/bench-env/Scripts/python.exe"
 & $python -m pip install --upgrade pip
 & $python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu118
-& $python -m pip install demucs==4.0.1 soundfile==0.13.1
+& $python -m pip install demucs==4.0.1 soundfile==0.13.1 librosa==0.10.2.post1 pedalboard==0.9.26 numba==0.68.1 numpy==2.3.5
 & $python -c "import torch; print(torch.cuda.get_device_name())"
 ```
 
-Use a current NVIDIA driver. The last command should print your CUDA GPU name. The app downloads the 52 MiB `htdemucs_6s` checkpoint on its first separation and verifies its SHA-256 before loading it. Model weights and generated media stay under the ignored `media/` directory.
+For CPU-only Windows, replace the CUDA PyTorch installation command with `& $python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu` and omit the CUDA device check. On Apple Silicon, use a native arm64 Python and install the macOS builds:
+
+```sh
+python3.12 -m venv media/bench-env
+media/bench-env/bin/python -m pip install --upgrade pip
+media/bench-env/bin/python -m pip install torch==2.6.0 torchaudio==2.6.0 demucs==4.0.1 soundfile==0.13.1 librosa==0.10.2.post1 pedalboard==0.9.26 numba==0.68.1 numpy==2.3.5
+```
+
+Install FFmpeg and ffprobe on PATH on both platforms. Apple GPU processing has not yet been validated on a Mac; automatic mode retries on CPU if GPU inference fails. The app downloads the 52 MiB `htdemucs_6s` checkpoint on its first separation and verifies its SHA-256. Model weights and generated media stay under the ignored `media/` directory.
+
+Start the app with `npm run dev` for automatic detection, or use `npm run dev -- --device=cpu` and `npm run dev -- --device=gpu` to compare devices. The GPU option requires an available CUDA or Apple GPU and does not silently fall back. CPU processing may take substantially longer. The selected device appears in the separation progress.
 
 If setup fails, check [the validated model and hardware notes](docs/separation-models.md).
 
@@ -60,9 +69,9 @@ $env:TEST_GPU = "1"
 npm test
 ```
 
-## Separate a song on Windows
+## Separation setup notes
 
-Install the [GPU dependencies](docs/separation-models.md) in `media/bench-env` and put FFmpeg and ffprobe on PATH. The first run downloads the model if needed and verifies its SHA-256. Keep the local server running.
+Install the dependencies above in `media/bench-env` and put FFmpeg and ffprobe on PATH. The first run downloads the model if needed and verifies its SHA-256. Keep the local server running.
 
 1. Click **Choose song** and select one MP3, WAV or FLAC.
 2. Click **Choose output folder** and grant write access. The browser displays the folder name. Select **Change folder** to choose another destination.

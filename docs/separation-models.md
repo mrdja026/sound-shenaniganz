@@ -28,6 +28,12 @@ Use a new output directory per song. The script checks the 52.44 MiB checkpoint 
 
 ## Measurements
 
+### CPU and CUDA comparison (Windows)
+
+The same 249.24-second Woke Up This Morning MP3 and `htdemucs_6s` settings were run on the project machine using `validate_gpu.py --device cpu` and `--device gpu`. Both produced all six stems. The CPU run took 33.23 seconds and the RTX 4080 SUPER run took 5.01 seconds; this processing timer includes decoding, inference and WAV writes, but excludes process startup and checkpoint loading. CUDA peak allocator use was 619 MiB allocated / 896 MiB reserved; CPU peak memory and full end-to-end times were not measured. Both vocal files were stereo 44.1 kHz with 10,991,484 frames, with an RMS sample difference of approximately 0.000077. These figures are one run on a high-end machine, not a performance guarantee. The generated stems are under ignored `media/ab-device-cpu/` and `media/ab-device-gpu/` for listening; subjective comparison remains to be done.
+
+Apple Silicon MPS and CPU remain untested. On a Mac, repeat both commands with the same source and inspect all six stems, elapsed time, memory, and the reported device before describing that platform as validated. Automatic mode falls back to CPU when GPU inference fails; forced GPU mode reports the failure.
+
 On native Windows with RTX 4080 SUPER and driver 617.42, the first 10-second mono test tone took 4.22 s. All six WAVs had 441,000 stereo frames with finite samples. Peak PyTorch CUDA memory was 618.42 MiB allocated and 832 MiB reserved. These are allocator peaks, excluding driver context and unrelated GPU use. The timer includes decoding, first inference, synchronization and WAV writes, excluding process startup and checkpoint loading.
 
 ### Full songs on the same GPU

@@ -1,16 +1,16 @@
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Connect } from 'vite'
+import { python } from './python'
 
 const MAX_BODY = 256 * 1024 * 1024
 const stub = process.env.SHENANIGANZ_ANALYSIS_STUB === '1'
 
 function analyze(mode: 'tempo' | 'key', source: string, fallback: boolean) {
   return new Promise<string>((done, fail) => {
-    const python = resolve('media/bench-env/Scripts/python.exe')
     const args = ['-u', 'analyze_audio.py', mode, source]
     if (fallback) args.push('--fallback')
     const child = spawn(python, args, {

@@ -1,16 +1,16 @@
 import { spawn } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Connect } from 'vite'
+import { python } from './python'
 
 const MAX_BODY = 512 * 1024 * 1024
 
 function runTransform(source: string, destination: string, stretchRatio: number,
   semitones: number, targetFrames: number | undefined) {
   return new Promise<void>((done, fail) => {
-    const python = resolve('media/bench-env/Scripts/python.exe')
     const args = ['-u', 'transform_audio.py', source, destination,
       '--stretch-ratio', String(stretchRatio), '--semitones', String(semitones)]
     if (targetFrames !== undefined) args.push('--target-frames', String(targetFrames))
