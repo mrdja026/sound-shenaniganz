@@ -11,7 +11,8 @@ export class Transport {
   private start = 0
   readonly duration: number
 
-  constructor(private context: BaseAudioContext, private stems: AudioBuffer[], private offsets: number[] = stems.map(() => 0)) {
+  constructor(private context: BaseAudioContext, private stems: AudioBuffer[], private offsets: number[] = stems.map(() => 0),
+    private output: AudioNode = context.destination) {
     this.duration = Math.max(0, ...stems.map((stem, index) => stem.duration + offsets[index]))
   }
 
@@ -42,7 +43,7 @@ export class Transport {
       source.buffer = buffer
       const gain = this.context.createGain()
       gain.gain.value = this.levels[index] ?? 1
-      source.connect(gain).connect(this.context.destination)
+      source.connect(gain).connect(this.output)
       return [{ source, gain, index }]
     })
     // Schedule the complete set against one clock, ahead of the next live render block.

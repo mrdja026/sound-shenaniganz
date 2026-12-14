@@ -31,6 +31,10 @@ Click or drag anywhere on the waveforms to seek. Shorter stems fall silent when 
 
 Drag a song's alignment handle left or right to move all of its stems together. Click its name above the timeline to enter an offset in seconds or remove it from the mix. Offsets cannot be negative, and the song keeps its original speed. Removing a song leaves its files on disk.
 
+## Export a mix
+
+The output meter shows the peak during playback. **CLIP** indicates a detected peak at or above full scale. Click it to clear the warning after adjusting your mix. Click **Export WAV** to choose a destination in Chrome or Edge. The exported stereo 32-bit float WAV includes offsets, volume, mute and solo settings, and ends with the last audible stem. It preserves samples above full scale, which can clip during playback or conversion to integer audio. Export activity and errors appear under **Export activity** until the page is reloaded.
+
 ## Verification
 
 - `npm run build` checks TypeScript and builds the app in `app/dist`.

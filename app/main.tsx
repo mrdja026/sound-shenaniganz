@@ -7,6 +7,8 @@ import { Orbit, Ribbons } from './Orbit'
 import { Transport } from './transport'
 import { Mixer, newSong, soundOf, type Stem, type Song } from './Mixer'
 import { Separation } from './Separation'
+import { Meter } from './meter'
+import { renderMix } from './export'
 import './style.css'
 
 const digits = (n: number) => String(Math.floor(n)).padStart(2, '0')
@@ -16,6 +18,7 @@ function App() {
   const input = useRef<HTMLInputElement>(null)
   const folder = useRef<HTMLInputElement>(null)
   const audio = useRef<AudioContext | null>(null)
+  const meter = useRef<Meter | null>(null)
   const playbackRequest = useRef(0)
   const transport = useRef<Transport | null>(null)
   const [stems, setStems] = useState<Stem[]>([])
@@ -26,6 +29,10 @@ function App() {
   const [importName, setImportName] = useState('')
   const [position, setPosition] = useState(0)
   const [playing, setPlaying] = useState(false)
+  const [peak, setPeak] = useState(0)
+  const [clipped, setClipped] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [activity, setActivity] = useState<string[]>([])
   const duration = transport.current?.duration ?? 0
   const songs = useMemo(() => [...new Set(stems.map(stem => stem.song))], [stems])
 
@@ -54,7 +61,7 @@ function App() {
       const position = old?.position ?? 0
       const playing = old?.playing ?? false
       old?.pause()
-      transport.current = new Transport(audio.current, next.map(stem => stem.buffer), next.map(stem => stem.song.offset))
+      transport.current = new Transport(audio.current, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current!.input)
       transport.current.setMix(next)
       transport.current.seek(position)
       if (playing && position < transport.current.duration) transport.current.play()
@@ -75,6 +82,10 @@ function App() {
     const invalid = []
     try {
       const context = audio.current ??= new AudioContext()
+      meter.current ??= await Meter.create(context, value => {
+        setPeak(value)
+        if (value >= 1) setClipped(true)
+      })
       for (const file of files) {
         setLoading(file.name)
         try {
@@ -96,7 +107,7 @@ function App() {
       }
       if (invalid.length) setError('Could not open as WAV: ' + invalid.join(', '))
       if (next.length > stems.length) {
-        transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset))
+        transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current.input)
         transport.current.setMix(next)
         setStems(next)
         refresh()
@@ -136,6 +147,35 @@ function App() {
     const prefix = first.match(/^(.+?)\s*[-_–—]\s*(?:vocals|drums|bass|guitar|piano|other)$/i)?.[1]
     setImportName(prefix ?? '')
     setPendingFiles(files)
+  }
+
+  async function exportWav() {
+    if (exporting || !audio.current) return
+    const picker = (window as Window & { showSaveFilePicker?: (options: object) => Promise<FileSystemFileHandle> }).showSaveFilePicker
+    if (!picker) { setActivity(log => ['Export failed. Open the app in Chrome or Edge.', ...log]); return }
+    let handle: FileSystemFileHandle
+    try {
+      handle = await picker.call(window, { suggestedName: 'sound-shenaniganz.wav',
+        types: [{ description: 'WAV audio', accept: { 'audio/wav': ['.wav'] } }] })
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError'))
+        setActivity(log => ['Export failed. ' + (e instanceof Error ? e.message : String(e)), ...log])
+      return
+    }
+    try {
+      setExporting(true)
+      setActivity(log => ['Rendering ' + handle.name + '…', ...log])
+      const wav = await renderMix(stems, audio.current.sampleRate)
+      const output = await handle.createWritable()
+      await output.write(wav)
+      await output.close()
+      setActivity(log => ['Saved ' + handle.name + '.', ...log.slice(1)])
+    } catch (e) {
+      setActivity(log => ['Export failed. ' + (e instanceof Error ? e.message : String(e)),
+        ...log.filter(entry => !entry.startsWith('Rendering '))])
+    } finally {
+      setExporting(false)
+    }
   }
 
   return <main className={playing ? 'playing' : ''} onDragOver={e => e.preventDefault()} onDrop={e => {
@@ -192,12 +232,27 @@ function App() {
       </button>
       <div className="time">{clock(position)}<span>.{digits(position * 100 % 100)}</span></div>
       <small>/ {clock(duration)}</small>
+      <div className="output-meter" aria-label="Output level">
+        <small>Output</small>
+        <div role="meter" aria-label="Output peak" aria-valuemin={0} aria-valuemax={1}
+          aria-valuenow={Math.min(1, peak)} aria-valuetext={peak > 0 ? (20 * Math.log10(peak)).toFixed(1) + ' dBFS' : 'Silence'}>
+          <i style={{ width: Math.min(100, Math.max(0, (20 * Math.log10(peak || 0.0001) + 60) / 60 * 100)) + '%',
+            background: peak >= 1 ? '#ff6189' : peak >= 0.7 ? '#ffe47f' : '#67f9de' }} />
+        </div>
+        {clipped && <button className="clip" onClick={() => setClipped(false)} title="Clear clipping warning">CLIP</button>}
+      </div>
+      <button className="export-button" disabled={!duration || exporting || !!loading || separating} onClick={exportWav}>
+        {exporting ? 'Exporting…' : 'Export WAV'}
+      </button>
       <div className="legend" aria-label="Source songs">
         {songs.map(song => <span key={song.name} title={song.name} style={{ color: song.color }}>{song.name}</span>)}
       </div>
       <div className="count"><Layers3 size={16} /><small>{stems.length} {stems.length === 1 ? 'stem' : 'stems'}</small></div>
       {duration > 0 && <div className="progress" aria-hidden="true" style={{ transform: 'scaleX(' + position / duration + ')' }} />}
     </section>
+    {activity.length > 0 && <details open className="activity"><summary>Export activity</summary>
+      <ul>{activity.map((message, index) => <li key={index}>{message}</li>)}</ul>
+    </details>}
     {error && <p role="alert">{error}</p>}
     {loading && !separating && <p role="status">Opening {loading}…</p>}
     {!duration ? <button className="empty" disabled={!!loading || separating} onClick={() => input.current?.click()}>
