@@ -1,0 +1,5 @@
+/media
+.env
+.env_local
+/node_modules
+
