@@ -15,6 +15,7 @@ os.environ.setdefault(
 
 import librosa
 import numpy as np
+from scipy import signal as scipy_signal
 import soundfile as sf
 
 MIN_TEMPO = 40.0
@@ -65,7 +66,7 @@ def _alternatives(bpm: float, regularity: float, fallback: bool,
         candidate = bpm * factor
         if candidate < MIN_TEMPO or candidate > MAX_TEMPO:
             continue
-        confidence = float(np.clip(regularity * autocorrelation_at(bpm, candidate), 0, 1))
+        confidence = float(np.clip(regularity * autocorrelation_at(candidate), 0, 1))
         if fallback:
             confidence *= 0.75
         if confidence >= MIN_CONFIDENCE_ALTERNATIVE:
@@ -75,6 +76,31 @@ def _alternatives(bpm: float, regularity: float, fallback: bool,
                 "confidence": round(confidence, 3),
             })
     return sorted(alternatives, key=lambda item: item["confidence"], reverse=True)
+
+
+def _best_downbeat(signal: np.ndarray, sample_rate: int, beats: np.ndarray) -> float:
+    if beats.size < 4:
+        return round(float(beats[0]), 4)
+    cutoff = min(150.0, sample_rate * 0.45)
+    sos = scipy_signal.butter(4, cutoff / (sample_rate / 2), btype="low", output="sos")
+    low = scipy_signal.sosfilt(sos, signal.astype(np.float64))
+    energies = []
+    for beat in beats:
+        start = max(0, int((float(beat) - 0.04) * sample_rate))
+        end = min(len(low), int((float(beat) + 0.08) * sample_rate))
+        window = low[start:end]
+        energies.append(float(np.mean(window ** 2)) if window.size else 0.0)
+    best_phase = 0
+    best_score = -1.0
+    for phase in range(4):
+        values = energies[phase::4]
+        if not values:
+            continue
+        score = float(np.mean(values))
+        if score > best_score:
+            best_score = score
+            best_phase = phase
+    return round(float(beats[best_phase]), 4)
 
 
 def analyze_tempo(samples: np.ndarray, sample_rate: int, *, fallback: bool = False) -> dict[str, Any]:
@@ -114,7 +140,7 @@ def analyze_tempo(samples: np.ndarray, sample_rate: int, *, fallback: bool = Fal
     autocorrelation = librosa.autocorrelate(onset, max_size=max_lag)
     max_autocorrelation = max(float(autocorrelation[0]), 1e-9)
 
-    def autocorrelation_at(primary_bpm: float, candidate_bpm: float) -> float:
+    def autocorrelation_at(candidate_bpm: float) -> float:
         lag = 60.0 / candidate_bpm * sample_rate / hop_length
         if lag <= 0 or lag >= autocorrelation.size - 1:
             return 0.0
@@ -123,18 +149,19 @@ def analyze_tempo(samples: np.ndarray, sample_rate: int, *, fallback: bool = Fal
         value = (1 - fraction) * autocorrelation[lower] + fraction * autocorrelation[lower + 1]
         return max(0.0, float(value) / max_autocorrelation)
 
-    primary_ac = autocorrelation_at(bpm, bpm)
+    primary_ac = autocorrelation_at(bpm)
     confidence = float(np.clip(regularity * (0.6 * alignment_score + 0.4 * primary_ac), 0, 1))
     if fallback:
         confidence *= 0.75
     alternatives = _alternatives(bpm, regularity, fallback, autocorrelation_at)
     first_beat = round(float(beat_times[0]), 4)
+    downbeat = _best_downbeat(signal, sample_rate, beat_times)
     return {
         "bpm": round(bpm, 2),
         "confidence": round(confidence, 3),
         "alternatives": alternatives,
         "firstBeat": first_beat,
-        "downbeat": first_beat,
+        "downbeat": downbeat,
         "beats": [round(float(value), 4) for value in beat_times],
         "beatConfidence": round(regularity, 3),
         "fallback": fallback,

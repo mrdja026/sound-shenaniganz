@@ -103,13 +103,13 @@ function App() {
 
   function tempoSignature(match?: TempoMatch) {
     return match ? [match.status, match.targetBpm, match.sourceBpm, match.ratio,
-      match.fingerprint, match.referenceId].join(':') : ''
+      match.fingerprint, match.referenceId, match.referenceFingerprint].join(':') : ''
   }
 
   function keySignature(match?: KeyMatch) {
     return match ? [match.status, match.scope, match.semitones, match.targetKey.label,
       match.sourceKeyLabel, match.referenceId, match.targetSongId,
-      match.fingerprint, match.targetFingerprint].join(':') : ''
+      match.fingerprint, match.targetFingerprint, match.referenceFingerprint].join(':') : ''
   }
 
   function songPlans(song: Song, songStems: Stem[]) {
@@ -121,7 +121,8 @@ function App() {
       const ratio = tempo?.ratio ?? 1
       const semitones = keyMatch && stemAffectedByKeyScope(stem, keyMatch.scope)
         ? keyMatch.semitones : 0
-      const affected = ratio !== 1 || semitones !== 0
+      const frameMismatch = !!tempo && stem.originalBuffer.length !== commonFrames
+      const affected = ratio !== 1 || semitones !== 0 || frameMismatch
       const cacheKey = [stem.id, ratio.toFixed(8), String(semitones),
         targetFrames ?? 'auto'].join(':')
       return { stem, ratio, semitones, targetFrames, affected, cacheKey }
@@ -284,6 +285,7 @@ function App() {
       if (!match || match.status !== 'applied') return true
       return song.id !== reference.id &&
         match.referenceId === reference.id &&
+        match.referenceFingerprint === songFingerprint(current, reference) &&
         referenceBpm !== null &&
         match.targetBpm === referenceBpm &&
         match.sourceBpm === effectiveBpm(song.analysis) &&
@@ -295,6 +297,7 @@ function App() {
       const ownerKey = effectiveKey(song.analysis)
       if (!ownerKey || ownerKey.label !== match.sourceKeyLabel ||
           match.referenceId !== reference.id ||
+          match.referenceFingerprint !== songFingerprint(current, reference) ||
           match.fingerprint !== songFingerprint(current, song)) return false
       if (song.id !== reference.id) {
         const referenceKey = effectiveReferenceKey(reference)
@@ -363,12 +366,13 @@ function App() {
     if (referenceBpm === null || sourceBpm === null || sourceBpm <= 0) return
     const ratio = referenceBpm / sourceBpm
     const fingerprint = songFingerprint(current, song)
+    const referenceFingerprint = songFingerprint(current, reference)
     const songStems = current.filter(stem => stem.song.id === song.id)
     if (!songStems.length) return
     const alignedOffset = alignOffsetForTempo(song, reference, ratio) ?? song.offset
     const processing: TempoMatch = {
       status: 'processing', targetBpm: referenceBpm, sourceBpm, ratio, fingerprint,
-      referenceId: reference.id, previousOffset: song.offset,
+      referenceId: reference.id, referenceFingerprint, previousOffset: song.offset,
     }
     matchingSongs.current.add(songId)
     playbackRequest.current++
@@ -387,6 +391,7 @@ function App() {
       if (!latestSong || !latestReference) return
       const latestReferenceBpm = effectiveBpm(latestReference.analysis)
       const changed = latestReference.id !== reference.id ||
+        songFingerprint(latest, latestReference) !== referenceFingerprint ||
         latestReferenceBpm !== referenceBpm ||
         latestSong.id === latestReference.id ||
         effectiveBpm(latestSong.analysis) !== sourceBpm ||
@@ -445,12 +450,13 @@ function App() {
         Math.abs(plan.semitones) > 12) return
     const fingerprint = songFingerprint(current, owner)
     const targetFingerprint = songFingerprint(current, targetSong)
+    const referenceFingerprint = songFingerprint(current, reference)
     const referenced = owner.id === reference.id
     const processing: KeyMatch = {
       status: 'processing', scope: plan.scope, semitones: plan.semitones,
       targetKey: plan.targetKey, sourceKeyLabel: ownerKey.label,
       referenceId: reference.id, targetSongId: targetSong.id,
-      fingerprint, targetFingerprint,
+      fingerprint, targetFingerprint, referenceFingerprint,
     }
     matchingSongs.current.add(owner.id)
     playbackRequest.current++
@@ -472,6 +478,7 @@ function App() {
       let changed = !latestOwnerKey || latestOwnerKey.label !== ownerKey.label ||
         songFingerprint(latest, latestOwner) !== fingerprint ||
         latestReference.id !== reference.id ||
+        songFingerprint(latest, latestReference) !== referenceFingerprint ||
         tempoSignature(latestOwner.tempoMatch) !== tempoSignature(owner.tempoMatch)
       if (!referenced) {
         const latestReferenceKey = effectiveReferenceKey(latestReference)

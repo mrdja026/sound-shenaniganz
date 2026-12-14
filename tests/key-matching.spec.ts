@@ -345,6 +345,28 @@ test('tempo and key matches compose on effective audio and each reverts independ
   await expect(page.getByRole('button', { name: 'Shift Song 2 whole song except Drums -3 st to C major' })).toBeVisible()
 })
 
+test('reference BPM change revokes combined tempo and key matches without leaving shifted audio behind', async ({ page }) => {
+  await mockAnalysis(page, ['C major', 'C minor'], [100, 80])
+  await mockTransform(page)
+  await page.goto('/')
+  await addStems(page, [wave('drums.wav', 4), wave('vocals.wav', 4), wave('guitar.wav', 4)], 'Song 1')
+  await expect(page.getByLabel('Detected key Song 1')).toHaveText('C major · 8B')
+  await addStems(page, [wave('vocals.wav', 10), wave('bass.wav', 10), wave('drums.wav', 10)], 'Song 2')
+  await expect(page.getByLabel('Detected key Song 2')).toHaveText('C minor · 5A')
+  await page.getByRole('button', { name: 'Match tempo for Song 2' }).click()
+  await expect(page.getByLabel('Tempo match Song 2')).toHaveText('Matched to 100.0 BPM (×1.250)')
+  await page.getByRole('button', { name: 'Shift Song 2 whole song except Drums -3 st to C major' }).click()
+  await expect(page.getByLabel('Key match Song 2')).toHaveText(
+    'Shifted whole song except Drums -3 st to C major')
+  await page.getByLabel('BPM override for Song 1').fill('120')
+  const card = page.getByLabel('Analysis Song 2')
+  await expect(card).toContainText('Tempo match stale — apply again.')
+  await expect(card).toContainText('Key match stale — apply again.')
+  await expect(page.getByLabel('Tempo match Song 2')).toHaveCount(0)
+  await expect(page.getByLabel('Key match Song 2')).toHaveCount(0)
+  await expect(page.getByRole('slider', { name: 'Seek' })).toHaveAttribute('max', '10')
+})
+
 test('WAV export renders key-matched effective audio', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(window, 'showSaveFilePicker', { value: async () => {

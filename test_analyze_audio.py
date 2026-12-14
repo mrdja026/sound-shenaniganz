@@ -55,7 +55,8 @@ class TempoAnalysisTest(unittest.TestCase):
         self.assertGreater(result["beatConfidence"], 0.5)
         self.assertGreaterEqual(len(result["beats"]), 8)
         self.assertAlmostEqual(result["firstBeat"], result["beats"][0], places=3)
-        self.assertAlmostEqual(result["downbeat"], result["firstBeat"], places=3)
+        self.assertIn(result["downbeat"], result["beats"])
+        self.assertGreaterEqual(result["downbeat"], result["firstBeat"])
         self.assertTrue(any(abs(alt["bpm"] - 50.0) < 2.0 or abs(alt["bpm"] - 200.0) < 4.0
                             for alt in result["alternatives"]))
 

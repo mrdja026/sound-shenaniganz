@@ -46,15 +46,18 @@ function wav(frames: number, sampleRate: number, channels: number) {
 }
 
 async function mockTransform(page: import('@playwright/test').Page) {
+  const calls: string[] = []
   await page.route('**/api/transform/**', async route => {
     const body = route.request().postDataBuffer()!
     const url = new URL(route.request().url())
+    calls.push(url.search)
     const sampleRate = body.readUInt32LE(24)
     const channels = body.readUInt16LE(22)
     const target = url.searchParams.get('target_frames')
     const frames = target === null ? body.readUInt32LE(40) / (channels * 4) : Number(target)
     await route.fulfill({ contentType: 'audio/wav', body: wav(frames, sampleRate, channels) })
   })
+  return calls
 }
 
 async function addStems(page: import('@playwright/test').Page,
@@ -87,7 +90,7 @@ test('beat-grid math covers auto alignment, snapping, nudging and non-negative o
       ...source,
       tempoMatch: {
         status: 'applied' as const, targetBpm: 100, sourceBpm: 80, ratio: 1.25,
-        fingerprint: '', referenceId: 'ref',
+        fingerprint: '', referenceId: 'ref', referenceFingerprint: '',
       },
     }
     return {
@@ -129,6 +132,31 @@ test('tempo match auto-aligns downbeats and revert restores the previous offset'
   await expect(page.getByLabel('Offset Song 2')).toHaveText('0.10 s')
   await page.getByRole('button', { name: 'Revert tempo match for Song 2' }).click()
   await expect(page.getByLabel('Offset Song 2')).toHaveText('0.00 s')
+})
+
+test('WAV export includes the beat-aligned offset of a matched song', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'showSaveFilePicker', { value: async () => {
+      const root = await navigator.storage.getDirectory()
+      return root.getFileHandle('mix.wav', { create: true })
+    } })
+  })
+  await mockAnalysis(page, [[100, 0.5], [80, 0.5]])
+  const calls = await mockTransform(page)
+  await page.goto('/')
+  await addStems(page, [wave('drums.wav', 4)], 'Song 1')
+  await addStems(page, [wave('bass.wav', 10)], 'Song 2')
+  await page.getByRole('button', { name: 'Match tempo for Song 2' }).click()
+  await expect(page.getByLabel('Offset Song 2')).toHaveText('0.10 s')
+  await page.getByRole('button', { name: 'Export WAV' }).click()
+  await expect(page.getByText('Saved mix.wav.')).toBeAttached({ timeout: 10000 })
+  const frames = await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory()
+    const file = await (await root.getFileHandle('mix.wav')).getFile()
+    return (file.size - 44) / 8
+  })
+  const target = Number(new URLSearchParams(calls[0]).get('target_frames'))
+  expect(frames).toBe(target + Math.round(0.1 * 44100))
 })
 
 test('offset entry and dragging snap to the beat grid, toggle off, and beat/bar nudges work', async ({ page }) => {

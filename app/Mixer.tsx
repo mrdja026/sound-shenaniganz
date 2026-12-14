@@ -17,6 +17,7 @@ export type TempoMatch = {
   ratio: number
   fingerprint: string
   referenceId: string
+  referenceFingerprint: string
   previousOffset?: number
   appliedOffset?: number
   error?: string
@@ -32,6 +33,7 @@ export type KeyMatch = {
   targetSongId: string
   fingerprint: string
   targetFingerprint: string
+  referenceFingerprint: string
   error?: string
 }
 export type Song = {
