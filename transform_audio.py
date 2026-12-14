@@ -21,6 +21,10 @@ from pedalboard import time_stretch
 
 ENGINE_NAME = "pedalboard-rubberband"
 OUTPUT_SUBTYPE = "FLOAT"
+HIGH_QUALITY = True
+RETAIN_PHASE_CONTINUITY = True
+DEFAULT_TRANSIENT_MODE = "crisp"
+DEFAULT_PRESERVE_FORMANTS = False
 TRANSIENT_MODES = ("crisp", "mixed", "smooth")
 
 
@@ -31,37 +35,36 @@ def _stretch_ratio(value: float) -> float:
     return ratio
 
 
-def _target_frames(value: int) -> int:
+def _positive_int(value: int, name: str) -> int:
     if isinstance(value, bool):
-        raise ValueError("target_frames must be a positive integer")
+        raise ValueError(name + " must be a positive integer")
     try:
-        frames = operator.index(value)
+        number = operator.index(value)
     except TypeError as error:
-        raise ValueError("target_frames must be a positive integer") from error
-    if frames <= 0:
-        raise ValueError("target_frames must be a positive integer")
-    return frames
+        raise ValueError(name + " must be a positive integer") from error
+    if number <= 0:
+        raise ValueError(name + " must be a positive integer")
+    return number
 
 
 def expected_frames(frames: int, stretch_ratio: float) -> int:
     """Return the shared output frame count for a stem at ``stretch_ratio``."""
-    try:
-        input_frames = operator.index(frames)
-    except TypeError as error:
-        raise ValueError("frames must be a positive integer") from error
-    if input_frames <= 0:
-        raise ValueError("frames must be a positive integer")
+    input_frames = _positive_int(frames, "frames")
     ratio = _stretch_ratio(stretch_ratio)
     return max(1, math.floor(input_frames / ratio + 0.5))
 
 
-def _fit_frames(audio: np.ndarray, frames: int) -> np.ndarray:
-    if audio.shape[0] > frames:
-        return audio[:frames]
-    if audio.shape[0] < frames:
-        padding = np.zeros((frames - audio.shape[0], audio.shape[1]), dtype=np.float32)
-        return np.concatenate((audio, padding), axis=0)
-    return audio
+def fit_frames(audio: np.ndarray, frames: int) -> np.ndarray:
+    """Trim or zero-pad frames-by-channels audio to the shared target length."""
+    target = _positive_int(frames, "frames")
+    if audio.ndim != 2:
+        raise ValueError("audio must be frames-by-channels")
+    if audio.shape[0] > target:
+        return np.ascontiguousarray(audio[:target], dtype=np.float32)
+    if audio.shape[0] < target:
+        padding = np.zeros((target - audio.shape[0], audio.shape[1]), dtype=np.float32)
+        return np.ascontiguousarray(np.concatenate((audio, padding), axis=0), dtype=np.float32)
+    return np.ascontiguousarray(audio, dtype=np.float32)
 
 
 def transform_stem(
@@ -71,8 +74,8 @@ def transform_stem(
     semitones: float = 0.0,
     *,
     target_frames: int | None = None,
-    transient_mode: str = "crisp",
-    preserve_formants: bool = False,
+    transient_mode: str = DEFAULT_TRANSIENT_MODE,
+    preserve_formants: bool = DEFAULT_PRESERVE_FORMANTS,
 ) -> np.ndarray:
     """Time-stretch and/or pitch-shift one stem, preserving shape and levels."""
     ratio = _stretch_ratio(stretch_ratio)
@@ -92,7 +95,9 @@ def transform_stem(
         raise ValueError("samples must contain only finite values")
     channels = 1 if audio.ndim == 1 else audio.shape[1]
     work = audio[:, None] if audio.ndim == 1 else audio
-    wanted = expected_frames(work.shape[0], ratio) if target_frames is None else _target_frames(target_frames)
+    has_target = target_frames is not None
+    wanted = (expected_frames(work.shape[0], ratio)
+              if target_frames is None else _positive_int(target_frames, "target_frames"))
     if ratio == 1.0 and shift == 0.0:
         rendered = np.array(work, dtype=np.float32, copy=True)
     else:
@@ -101,16 +106,18 @@ def transform_stem(
             sample_rate,
             stretch_factor=ratio,
             pitch_shift_in_semitones=shift,
-            high_quality=True,
+            high_quality=HIGH_QUALITY,
             transient_mode=transient_mode,
-            retain_phase_continuity=True,
+            retain_phase_continuity=RETAIN_PHASE_CONTINUITY,
             preserve_formants=preserve_formants,
         ), dtype=np.float32)
         if rendered.ndim != 2 or rendered.shape[1] != channels:
             raise ValueError("engine returned an unexpected audio shape")
         if not np.isfinite(rendered).all():
             raise ValueError("processed audio contains non-finite samples")
-    fitted = _fit_frames(rendered, wanted)
+        if not has_target and abs(rendered.shape[0] - wanted) > 1:
+            raise ValueError("engine returned an unexpected frame count")
+    fitted = fit_frames(rendered, wanted)
     return np.ascontiguousarray(fitted[:, 0] if audio.ndim == 1 else fitted)
 
 
@@ -121,8 +128,8 @@ def transform_wav(
     semitones: float = 0.0,
     *,
     target_frames: int | None = None,
-    transient_mode: str = "crisp",
-    preserve_formants: bool = False,
+    transient_mode: str = DEFAULT_TRANSIENT_MODE,
+    preserve_formants: bool = DEFAULT_PRESERVE_FORMANTS,
 ) -> int:
     """Transform a WAV file into a new float WAV and return output frames."""
     samples, sample_rate = sf.read(Path(source), dtype="float32", always_2d=False)
@@ -149,8 +156,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Tempo/speed multiplier (target BPM / source BPM)")
     parser.add_argument("--semitones", type=float, default=0.0)
     parser.add_argument("--target-frames", type=int, default=None)
-    parser.add_argument("--transient-mode", choices=TRANSIENT_MODES, default="crisp")
-    parser.add_argument("--preserve-formants", action="store_true")
+    parser.add_argument("--transient-mode", choices=TRANSIENT_MODES, default=DEFAULT_TRANSIENT_MODE)
+    parser.add_argument("--preserve-formants", action="store_true", default=DEFAULT_PRESERVE_FORMANTS)
     args = parser.parse_args(argv)
     frames = transform_wav(
         args.source,

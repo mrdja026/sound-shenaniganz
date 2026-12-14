@@ -20,7 +20,17 @@ import librosa
 import numpy as np
 import soundfile as sf
 
-from transform_audio import ENGINE_NAME, expected_frames, transform_stem
+from transform_audio import (
+    DEFAULT_PRESERVE_FORMANTS,
+    DEFAULT_TRANSIENT_MODE,
+    ENGINE_NAME,
+    HIGH_QUALITY,
+    OUTPUT_SUBTYPE,
+    RETAIN_PHASE_CONTINUITY,
+    expected_frames,
+    fit_frames,
+    transform_stem,
+)
 
 BASELINE_NAME = "librosa-phase-vocoder"
 ANALYSIS_RATE = 22050
@@ -47,15 +57,6 @@ CASES = (
 )
 
 
-def _fit_frames(audio: np.ndarray, target: int) -> np.ndarray:
-    if audio.shape[0] > target:
-        audio = audio[:target]
-    if audio.shape[0] < target:
-        pad = np.zeros((target - audio.shape[0], audio.shape[1]), dtype=np.float32)
-        audio = np.concatenate((audio, pad), axis=0)
-    return np.ascontiguousarray(audio, dtype=np.float32)
-
-
 def librosa_transform(samples: np.ndarray, sample_rate: int, stretch_ratio: float,
                       semitones: float, target_frames: int) -> np.ndarray:
     audio = np.asarray(samples, dtype=np.float32)
@@ -69,7 +70,7 @@ def librosa_transform(samples: np.ndarray, sample_rate: int, stretch_ratio: floa
         if semitones != 0.0:
             channel = librosa.effects.pitch_shift(channel, sr=sample_rate, n_steps=semitones)
         channels.append(channel)
-    combined = _fit_frames(np.column_stack(channels).astype(np.float32), target_frames)
+    combined = fit_frames(np.column_stack(channels).astype(np.float32), target_frames)
     return combined[:, 0] if mono else combined
 
 
@@ -207,11 +208,11 @@ def benchmark(output_dir: Path | None) -> dict[str, Any]:
             "package": "pedalboard",
             "version": version("pedalboard"),
             "settings": {
-                "high_quality": True,
-                "transient_mode": "crisp",
-                "retain_phase_continuity": True,
-                "preserve_formants": False,
-                "output_subtype": "FLOAT",
+                "high_quality": HIGH_QUALITY,
+                "transient_mode": DEFAULT_TRANSIENT_MODE,
+                "retain_phase_continuity": RETAIN_PHASE_CONTINUITY,
+                "preserve_formants": DEFAULT_PRESERVE_FORMANTS,
+                "output_subtype": OUTPUT_SUBTYPE,
             },
         },
         "baseline": {
@@ -241,9 +242,25 @@ def benchmark(output_dir: Path | None) -> dict[str, Any]:
         report["cases"].append(entry)
         if output_dir is not None:
             prefix = output_dir / "audition" / case.name
-            sf.write(str(prefix) + "-source.wav", samples, sample_rate, subtype="FLOAT")
-            sf.write(str(prefix) + "-pedalboard.wav", chosen, sample_rate, subtype="FLOAT")
-            sf.write(str(prefix) + "-librosa.wav", baseline, sample_rate, subtype="FLOAT")
+            sf.write(str(prefix) + "-source.wav", samples, sample_rate, subtype=OUTPUT_SUBTYPE)
+            sf.write(str(prefix) + "-pedalboard.wav", chosen, sample_rate, subtype=OUTPUT_SUBTYPE)
+            sf.write(str(prefix) + "-librosa.wav", baseline, sample_rate, subtype=OUTPUT_SUBTYPE)
+        if case.name == "vocals-pitch":
+            preserved_start = perf_counter()
+            preserved = transform_stem(
+                samples, sample_rate, case.stretch_ratio, case.semitones,
+                target_frames=wanted, preserve_formants=not DEFAULT_PRESERVE_FORMANTS,
+            )
+            preserved_seconds = perf_counter() - preserved_start
+            report["formant_check"] = {
+                "case": case.name,
+                "default_metrics": entry["engine"],
+                "formant_preserved_metrics": _metrics(
+                    samples, preserved, sample_rate, case, wanted, preserved_seconds),
+            }
+            if output_dir is not None:
+                prefix = output_dir / "audition" / (case.name + "-formants")
+                sf.write(str(prefix) + ".wav", preserved, sample_rate, subtype=OUTPUT_SUBTYPE)
     return report
 
 

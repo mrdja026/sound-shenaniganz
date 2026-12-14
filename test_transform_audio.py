@@ -57,8 +57,8 @@ class TransformStemTest(unittest.TestCase):
         expected_hz = 440.0 * 2 ** (2 / 12)
         self.assertEqual(result.shape, samples.shape)
         self.assertAlmostEqual(dominant_frequency(result), expected_hz, delta=2.0)
-        self.assertGreater(rms(result) / rms(samples), 0.7)
-        self.assertLess(rms(result) / rms(samples), 1.3)
+        self.assertGreater(rms(result) / rms(samples), 0.95)
+        self.assertLess(rms(result) / rms(samples), 1.05)
 
     def test_time_stretch_changes_duration_and_preserves_pitch_and_level(self) -> None:
         samples = tone()
@@ -75,6 +75,33 @@ class TransformStemTest(unittest.TestCase):
         result = transform_stem(samples, 44100, stretch_ratio=1.2, semitones=2.0)
         self.assertEqual(result.shape, (expected_frames(len(samples), 1.2),))
         self.assertAlmostEqual(dominant_frequency(result), 440.0 * 2 ** (2 / 12), delta=2.5)
+        self.assertGreater(rms(result) / rms(samples), 0.95)
+        self.assertLess(rms(result) / rms(samples), 1.05)
+
+    def test_same_target_frames_keeps_coincident_pulses_aligned_across_stems(self) -> None:
+        sample_rate = 44100
+        ratio = 1.08
+        position = (8000, 22050, 36000)
+
+        def pulses(amplitude: float) -> np.ndarray:
+            signal = np.zeros(sample_rate, dtype=np.float32)
+            for index in position:
+                signal[index] = amplitude
+            return signal
+
+        first = pulses(0.5)
+        second = pulses(0.25)
+        wanted = expected_frames(sample_rate, ratio)
+        first_out = transform_stem(first, sample_rate, ratio, 0.0, target_frames=wanted)
+        second_out = transform_stem(second, sample_rate, ratio, 0.0, target_frames=wanted)
+        self.assertEqual(first_out.shape, (wanted,))
+        self.assertEqual(second_out.shape, (wanted,))
+        for index in position:
+            approx = round(index / ratio)
+            window = slice(max(0, approx - 400), min(wanted, approx + 400))
+            first_peak = window.start + int(np.argmax(np.abs(first_out[window])))
+            second_peak = window.start + int(np.argmax(np.abs(second_out[window])))
+            self.assertEqual(first_peak, second_peak)
 
     def test_stereo_channels_remain_independent_and_relative_levels_are_kept(self) -> None:
         left = tone(hz=440, amplitude=0.2)
