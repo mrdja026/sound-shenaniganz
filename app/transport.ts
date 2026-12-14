@@ -11,8 +11,8 @@ export class Transport {
   private start = 0
   readonly duration: number
 
-  constructor(private context: BaseAudioContext, private stems: AudioBuffer[]) {
-    this.duration = Math.max(0, ...stems.map(stem => stem.duration))
+  constructor(private context: BaseAudioContext, private stems: AudioBuffer[], private offsets: number[] = stems.map(() => 0)) {
+    this.duration = Math.max(0, ...stems.map((stem, index) => stem.duration + offsets[index]))
   }
 
   get position() {
@@ -37,7 +37,7 @@ export class Transport {
     if (this.playing || !this.duration) return
     if (this.position >= this.duration) this.seek(0)
     this.nodes = this.stems.flatMap((buffer, index) => {
-      if (buffer.duration <= this.offset) return []
+      if (buffer.duration + this.offsets[index] <= this.offset) return []
       const source = this.context.createBufferSource()
       source.buffer = buffer
       const gain = this.context.createGain()
@@ -47,7 +47,10 @@ export class Transport {
     })
     // Schedule the complete set against one clock, ahead of the next live render block.
     this.start = this.context.currentTime + (this.context instanceof AudioContext ? 0.02 : 0)
-    for (const { source } of this.nodes) source.start(this.start, this.offset)
+    for (const { source, index } of this.nodes) {
+      const delay = Math.max(0, this.offsets[index] - this.offset)
+      source.start(this.start + delay, Math.max(0, this.offset - this.offsets[index]))
+    }
   }
 
   pause() {

@@ -27,6 +27,10 @@ The timeline groups matching sounds together. Each source song has a consistent 
 
 Click or drag anywhere on the waveforms to seek. Shorter stems fall silent when they end. Adding WAVs keeps existing levels, mutes and solos and pauses playback at zero.
 
+## Align songs
+
+Drag a song's alignment handle left or right to move all of its stems together. Click its name above the timeline to enter an offset in seconds or remove it from the mix. Offsets cannot be negative, and the song keeps its original speed. Removing a song leaves its files on disk.
+
 ## Verification
 
 - `npm run build` checks TypeScript and builds the app in `app/dist`.

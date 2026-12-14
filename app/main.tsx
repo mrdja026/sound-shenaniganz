@@ -44,7 +44,20 @@ function App() {
   }, [playing])
 
   function update(next: Stem[]) {
-    transport.current?.setMix(next)
+    const old = transport.current
+    const changed = stems.length !== next.length || stems.some((stem, i) =>
+      stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset)
+    if (changed && audio.current) {
+      playbackRequest.current++
+      const position = old?.position ?? 0
+      const playing = old?.playing ?? false
+      old?.pause()
+      transport.current = new Transport(audio.current, next.map(stem => stem.buffer), next.map(stem => stem.song.offset))
+      transport.current.setMix(next)
+      transport.current.seek(position)
+      if (playing && position < transport.current.duration) transport.current.play()
+      refresh()
+    } else old?.setMix(next)
     setStems(next)
   }
 
@@ -81,8 +94,9 @@ function App() {
       }
       if (invalid.length) setError('Could not open as WAV: ' + invalid.join(', '))
       if (next.length > stems.length) {
-        transport.current = new Transport(context, next.map(stem => stem.buffer))
-        update(next)
+        transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset))
+        transport.current.setMix(next)
+        setStems(next)
         refresh()
       }
     } catch {

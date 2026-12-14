@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AudioWaveform, Drum, Guitar, MicVocal, Pencil, Piano, Waves, Cable } from 'lucide-react'
 import { level, type Mix } from './transport'
 import { Waveform } from './Waveform'
@@ -7,7 +7,7 @@ const colors = ['#ff855f', '#7ad9bb', '#ac97fa', '#f9ce81', '#91bdf3', '#f398b7'
 const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
 const icons = new Map(Object.entries({ Vocals: MicVocal, Drums: Drum, Bass: Waves, Guitar, Piano, Other: Cable }))
 
-export type Song = { name: string, color: string }
+export type Song = { name: string, color: string, offset: number }
 export type Stem = Mix & { name: string, buffer: AudioBuffer, song: Song, sound: string }
 
 export function newSong(songs: Song[], name: string): Song {
@@ -19,7 +19,7 @@ export function newSong(songs: Song[], name: string): Song {
   }
   let label = name
   for (let i = 2; songs.some(song => song.name === label); i++) label = name + ' (' + i + ')'
-  return { name: label, color }
+  return { name: label, color, offset: 0 }
 }
 
 export function soundOf(name: string, stems: Stem[]) {
@@ -61,11 +61,52 @@ function Assignment({ stem, songs, groups, apply, close }: {
   </dialog>
 }
 
+function SongManagement({ song, change, remove, close }: {
+  song: Song, change: (offset: number) => void, remove: () => void, close: () => void
+}) {
+  const [value, setValue] = useState(String(song.offset))
+  return <dialog ref={node => { if (node && !node.open) node.showModal() }} aria-label={'Manage ' + song.name} onCancel={close}>
+    <form onSubmit={event => {
+      event.preventDefault()
+      const offset = Number(value)
+      if (Number.isFinite(offset) && offset >= 0) { change(offset); close() }
+    }}>
+      <h2>{song.name}</h2>
+      <label>Offset in seconds<input type="number" min="0" step="0.001" required value={value}
+        onChange={event => setValue(event.target.value)} /></label>
+      <p>All stems move together. Removing a song keeps its files on disk.</p>
+      <footer><button type="button" onClick={remove}>Remove song</button>
+        <button type="button" onClick={close}>Cancel</button><button className="import">Apply offset</button></footer>
+    </form>
+  </dialog>
+}
+
 export function Mixer({ stems, songs, update, duration, position, seek, loading, clock }: {
   stems: Stem[], songs: Song[], update: (next: Stem[]) => void, duration: number, position: number,
   seek: (seconds: number) => void, loading: boolean, clock: (seconds: number) => string
 }) {
   const [editing, edit] = useState<number | null>(null)
+  const [managing, manage] = useState<Song | null>(null)
+  const [drag, setDrag] = useState<{ song: Song, start: number, x: number, width: number, duration: number } | null>(null)
+  const [preview, setPreview] = useState<number | null>(null)
+  useEffect(() => {
+    if (!drag) return
+    let offset = drag.start
+    function move(event: PointerEvent) {
+      offset = Math.max(0, Math.round((drag!.start + (event.clientX - drag!.x) / drag!.width * drag!.duration) * 1000) / 1000)
+      setPreview(offset)
+    }
+    function end() {
+      const replacement = { ...drag!.song, offset }
+      update(stems.map(stem => stem.song === drag!.song ? { ...stem, song: replacement } : stem))
+      setPreview(null)
+      setDrag(null)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    return () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end) }
+  }, [drag])
   const soloing = stems.some(stem => stem.solo)
   const groups = [...new Set([...sounds, ...stems.map(stem => stem.sound)])]
   const rows = stems.map((stem, index) => ({ stem, index }))
@@ -74,7 +115,17 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
   function change(index: number, patch: Partial<Mix>) {
     update(stems.map((stem, i) => i === index ? { ...stem, ...patch } : stem))
   }
-  return <section className="timeline" aria-label="Timeline">
+  return <><div className="song-management" aria-label="Song alignment">
+    {songs.map(song => <div className="song-alignment" key={song.name} style={{ color: song.color }}>
+      <button disabled={loading} aria-label={'Manage ' + song.name} onClick={() => manage(song)}>{song.name}</button>
+      <span aria-label={'Offset ' + song.name}>{(drag?.song === song ? preview ?? song.offset : song.offset).toFixed(2)} s</span>
+      <div className="drag-track">
+        <button disabled={loading} className="drag-song" aria-label={'Drag ' + song.name}
+          title="Drag to align song" style={{ left: Math.min(100, 100 * (drag?.song === song ? preview ?? song.offset : song.offset) / duration) + '%' }}
+          onPointerDown={event => { event.preventDefault(); setDrag({ song, start: song.offset, x: event.clientX, width: event.currentTarget.parentElement!.clientWidth, duration }) }}>↔</button>
+      </div>
+    </div>)}
+  </div><section className="timeline" aria-label="Timeline">
     <div className="labels">
       <div className="mix-heading"><small>Sound / Song</small>
         {soloing && <button disabled={loading} onClick={() => update(stems.map(stem => ({ ...stem, solo: false })))}>
@@ -113,7 +164,9 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
         <small key={i}>{clock(i * duration / 8)}</small>)}</div>
       {rows.map(({ stem, index }) => <div className="row" key={index}
         style={{ color: stem.song.color, opacity: level(stem, soloing) ? 1 : 0.22 }}>
-        <Waveform key={stem.song.color} buffer={stem.buffer} name={stem.name} duration={duration} />
+        <div style={{ marginLeft: 100 * stem.song.offset / duration + '%', width: 100 * (duration - stem.song.offset) / duration + '%', height: '100%' }}>
+          <Waveform key={stem.song.color} buffer={stem.buffer} name={stem.name} duration={duration - stem.song.offset} />
+        </div>
       </div>)}
       <div className="head" style={{ left: position * 100 / duration + '%' }} />
       <input type="range" aria-label="Seek" aria-valuetext={clock(position)}
@@ -132,4 +185,8 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
         edit(null)
       }} />}
   </section>
+  {managing && <SongManagement song={managing} close={() => manage(null)}
+    change={offset => { const replacement = { ...managing, offset }; update(stems.map(stem => stem.song === managing ? { ...stem, song: replacement } : stem)) }}
+    remove={() => { update(stems.filter(stem => stem.song !== managing)); manage(null) }} />}
+  </>
 }
