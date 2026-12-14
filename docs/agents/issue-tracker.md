@@ -2,7 +2,7 @@
 
 Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
 
-The GitHub repository and remote have not yet been configured, and the `gh` CLI was not available during setup. Configure both before using the tracker; do not silently substitute a local tracker.
+The GitHub repository is `mrdja026/sound-shenaniganz`, configured as the `origin` remote. GitHub Issues is enabled, and the user confirmed that `gh` is on PATH and authenticated as `mrdja026` in their restarted console. Do not silently substitute a local tracker.
 
 ## Conventions
 

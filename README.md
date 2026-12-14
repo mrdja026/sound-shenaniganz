@@ -1,13 +1,64 @@
 # Sound Shenaniganz
 
-A local React and TypeScript timeline for playing WAV stems together. Run in PowerShell from the repository root with Node.js 22.21 and npm.
+Sound Shenaniganz is a local Windows app for separating songs into stems, combining multiple songs on a shared timeline, and exporting the mix.
+
+## Install on Windows
+
+Install these host tools first:
+
+- Node.js 22 or newer and npm
+- Python 3.12
+- FFmpeg, with both `ffmpeg` and `ffprobe` on PATH
+- NVIDIA driver with CUDA support
+- Desktop Chrome or Edge
+
+In PowerShell, from the repository root, install the JavaScript dependencies and start the app:
 
 ```powershell
 npm ci
 npm run dev
 ```
 
-Open the local URL printed by Vite in desktop Chrome or Edge. Choose **Add stems** or drop existing WAV files onto the page. Imported WAVs stay in browser memory and the timeline clears on reload.
+Keep this terminal open and visit the local URL Vite prints. The separation service runs in the Vite development server. The production static build does not include this local processing service.
+
+### Set up GPU separation
+
+Create a Python environment and install PyTorch with CUDA 11.8 support, Demucs, and audio dependencies:
+
+```powershell
+python -m venv media/bench-env
+$python = "media/bench-env/Scripts/python.exe"
+& $python -m pip install --upgrade pip
+& $python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu118
+& $python -m pip install demucs==4.0.1 soundfile==0.13.1
+& $python -c "import torch; print(torch.cuda.get_device_name())"
+```
+
+Use a current NVIDIA driver. The last command should print your CUDA GPU name. The app downloads the 52 MiB `htdemucs_6s` checkpoint on its first separation and verifies its SHA-256 before loading it. Model weights and generated media stay under the ignored `media/` directory.
+
+If setup fails, check [the validated model and hardware notes](docs/separation-models.md).
+
+## Separate a song
+
+1. In the app, click **Choose song** and select an MP3, WAV or FLAC.
+2. Click **Choose output folder** and grant write access to the selected folder.
+3. Click **Separate song**. The app writes the generated WAV stems into a named subfolder, then loads them into the timeline.
+
+The first run downloads model weights and can take longer. Keep the app open while it processes. You can also import an existing WAV folder with **Add folder**, or add individual WAV files with **Add stems**.
+
+## Run tests and build
+
+```powershell
+npm run build
+npm test
+```
+
+`npm test` uses the installed Google Chrome. GPU integration coverage is optional:
+
+```powershell
+$env:TEST_GPU = "1"
+npm test
+```
 
 ## Separate a song on Windows
 

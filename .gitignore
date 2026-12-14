@@ -1,8 +1,55 @@
-/media
+# Local audio, model weights, downloads and validation runs
+/media/
+/.worktrees/
+
+# Local configuration
 .env
 .env_local
-/node_modules
+.env.local
+.env.*.local
 
+# Python environments and dependency caches
+.venv/
+venv/
+/env/
+/bench-env/
+.uv-cache/
+.pixi/
+__pypackages__/
+
+# Python bytecode, native extensions and packaging
 __pycache__/
+*.py[cod]
+*$py.class
+*.whl
+*.egg
+*.egg-info/
+.eggs/
+/build/
+/dist/
+pip-wheel-metadata/
+
+# Python test, type-checking and lint output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.cover
+.ipynb_checkpoints/
+
+# Local logs and temporary downloads
+*.log
+*.part
+*.ytdl
+
+# Frontend dependencies and generated output
+/node_modules/
 /app/dist/
 /test-results/
+/playwright-report/
