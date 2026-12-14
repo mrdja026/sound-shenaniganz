@@ -1,27 +1,165 @@
-import type { CSSProperties } from 'react'
-import type { Song } from './Mixer'
+import { useEffect, useState, type CSSProperties } from 'react'
+import type { KeyMatchScope, Song, Stem } from './Mixer'
 import {
   KEY_OPTIONS, effectiveBpm, effectiveKey, keyByLabel,
   type KeyInfo, type SongAnalysis,
 } from './analysis'
+import {
+  effectiveReferenceKey, keyScopeWarnings, recommendKeyMatch, scopeLabel, semitoneLabel,
+  type KeyMatchPlan, type KeyMatchRecommendation,
+} from './matching'
 
 const percent = (value: number) => Math.round(Math.max(0, Math.min(1, value)) * 100) + '%'
 const bpmText = (value: number) => (Math.round(value * 10) / 10).toFixed(1)
 
-function AnalysisCard({ song, analysis, onManualBpm, onManualKey, onRetry }: {
+function KeyMatchManual({ song, reference, stems, recommendation, onApplyKeyMatch }: {
+  song: Song
+  reference: Song
+  stems: Stem[]
+  recommendation: KeyMatchRecommendation
+  onApplyKeyMatch: (plan: KeyMatchPlan) => void
+}) {
+  const referenceKey = effectiveReferenceKey(reference)
+  const defaultScope: KeyMatchScope = recommendation.recommended?.scope ?? 'whole-song-except-drums'
+  const defaultSemitones = recommendation.recommended?.semitones ??
+    recommendation.nearestSemitones ?? 1
+  const [scope, setScope] = useState<KeyMatchScope>(defaultScope)
+  const [semitones, setSemitones] = useState(String(defaultSemitones))
+  const signature = song.id + ':' + (recommendation.recommended?.id ?? recommendation.summary)
+  useEffect(() => {
+    setScope(defaultScope)
+    setSemitones(String(defaultSemitones))
+  }, [signature])
+  const value = Number(semitones)
+  const valid = referenceKey !== null && Number.isInteger(value) && value !== 0 &&
+    Math.abs(value) <= 12
+  const warnings = scope === 'vocals-only' ? keyScopeWarnings(stems, song, scope) : []
+  return <div className="analysis-manual">
+    <small>Manual key shift</small>
+    <select aria-label={'Key match scope for ' + song.name} value={scope}
+      onChange={event => setScope(event.target.value as KeyMatchScope)}>
+      <option value="whole-song-except-drums">Whole song except Drums</option>
+      <option value="vocals-only">Vocals only</option>
+    </select>
+    <input aria-label={'Semitone shift for ' + song.name} type="number" min="-12" max="12" step="1"
+      value={semitones} onChange={event => setSemitones(event.target.value)} />
+    {Number.isInteger(value) && Math.abs(value) > 3 &&
+      <small className="analysis-warning">Outside recommended ±3 semitones — artifacts possible</small>}
+    {warnings.map(warning => <small key={warning} className="analysis-warning">{warning}</small>)}
+    <button className="analysis-action" aria-label={'Apply manual key match for ' + song.name}
+      disabled={!valid} onClick={() => {
+        if (!referenceKey || !valid) return
+        onApplyKeyMatch({
+          ownerSongId: song.id, targetSongId: reference.id,
+          scope, semitones: value, targetKey: referenceKey,
+        })
+      }}>Apply manual key shift</button>
+  </div>
+}
+
+function KeyMatchSection({ song, stems, reference, onApplyKeyMatch, onRevertKeyMatch }: {
+  song: Song
+  stems: Stem[]
+  reference: Song
+  onApplyKeyMatch: (plan: KeyMatchPlan) => void
+  onRevertKeyMatch: (songId: string) => void
+}) {
+  const isReference = song.id === reference.id
+  const match = song.keyMatch
+  if (isReference && !match) return null
+  if (match?.status === 'processing') {
+    return <div className="analysis-match">
+      <small>Key match</small>
+      <span aria-label={'Key match status ' + song.name}>Matching key for {song.name}…</span>
+    </div>
+  }
+  if (match?.status === 'applied') {
+    return <div className="analysis-match">
+      <small>Key match</small>
+      <span aria-label={'Key match ' + song.name}>
+        Shifted {scopeLabel(match.scope)} {semitoneLabel(match.semitones)} to {match.targetKey.label}
+      </span>
+      <small>Drums unchanged</small>
+      <button className="analysis-action" aria-label={'Revert key match for ' + song.name}
+        onClick={() => onRevertKeyMatch(song.id)}>Revert key match</button>
+    </div>
+  }
+  if (isReference) {
+    return <div className="analysis-match">
+      <small>Key match</small>
+      {match?.status === 'failed' &&
+        <p className="analysis-warning">Key match failed: {match.error ?? 'Unknown error'}</p>}
+      {match?.status === 'stale' &&
+        <p className="analysis-warning">Key match stale — apply again.</p>}
+      {match && <button className="analysis-action" aria-label={'Retry key match for ' + song.name}
+        onClick={() => onApplyKeyMatch({
+          ownerSongId: song.id, targetSongId: match.targetSongId,
+          scope: match.scope, semitones: match.semitones, targetKey: match.targetKey,
+        })}>Retry key match</button>}
+    </div>
+  }
+  const recommendation = recommendKeyMatch(stems, reference, song)
+  return <div className="analysis-match">
+    <small>Key match</small>
+    {match?.status === 'failed' &&
+      <p className="analysis-warning">Key match failed: {match.error ?? 'Unknown error'}</p>}
+    {match?.status === 'stale' &&
+      <p className="analysis-warning">Key match stale — apply again.</p>}
+    {recommendation.kind === 'compatible' && <span>{recommendation.summary}</span>}
+    {recommendation.kind === 'unavailable' && <span>{recommendation.summary}</span>}
+    {recommendation.kind === 'beyond-limit' && <span>{recommendation.summary}</span>}
+    {recommendation.options.map(option =>
+      <div className="key-option" key={option.id}>
+        <button className="analysis-action" aria-label={option.label}
+          onClick={() => onApplyKeyMatch(option)}>
+          {option.label}
+        </button>
+        {option.recommended && <small className="analysis-tag">Recommended</small>}
+        <small>Affects: {option.affectedStemNames.join(', ')} (Drums unchanged)</small>
+        {option.warnings.map(warning =>
+          <small key={warning} className="analysis-warning">{warning}</small>)}
+      </div>)}
+    {match?.status === 'failed' &&
+      <button className="analysis-action" aria-label={'Retry key match for ' + song.name}
+        onClick={() => onApplyKeyMatch({
+          ownerSongId: song.id, targetSongId: match.targetSongId,
+          scope: match.scope, semitones: match.semitones, targetKey: match.targetKey,
+        })}>Retry key match</button>}
+    {recommendation.kind !== 'unavailable' &&
+      <KeyMatchManual song={song} reference={reference} stems={stems}
+        recommendation={recommendation} onApplyKeyMatch={onApplyKeyMatch} />}
+  </div>
+}
+
+function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm, stems,
+  onManualBpm, onManualKey, onRetry, onMatchTempo, onRevertTempo,
+  onApplyKeyMatch, onRevertKeyMatch }: {
   song: Song
   analysis?: SongAnalysis
+  isReference: boolean
+  referenceSong: Song
+  referenceBpm: number | null
+  stems: Stem[]
   onManualBpm: (songId: string, value: number | undefined) => void
   onManualKey: (songId: string, key: KeyInfo | undefined) => void
   onRetry: (songId: string) => void
+  onMatchTempo: (songId: string) => void
+  onRevertTempo: (songId: string) => void
+  onApplyKeyMatch: (plan: KeyMatchPlan) => void
+  onRevertKeyMatch: (songId: string) => void
 }) {
   const result = analysis?.result
   const bpm = effectiveBpm(analysis)
   const key = effectiveKey(analysis)
   const manual = analysis?.manualBpm !== undefined || analysis?.manualKey !== undefined
+  const tempoMatch = song.tempoMatch
+  const ratio = bpm !== null && referenceBpm !== null && bpm > 0 ? referenceBpm / bpm : null
   return <article className="analysis-card" aria-label={'Analysis ' + song.name}
     style={{ '--analysis-color': song.color } as CSSProperties}>
-    <div className="analysis-song"><i style={{ background: song.color }} /><b>{song.name}</b></div>
+    <div className="analysis-song"><i style={{ background: song.color }} /><b>{song.name}</b>
+      {isReference && <small className="analysis-reference" aria-label={'Reference song ' + song.name}>
+        Reference</small>}
+    </div>
     {(!analysis || analysis.status === 'analyzing') &&
       <p className="analysis-status">Analyzing {song.name}…</p>}
     {analysis?.status === 'failed' && <>
@@ -100,20 +238,70 @@ function AnalysisCard({ song, analysis, onManualBpm, onManualKey, onRetry }: {
         Use detected
       </button>}
     </>}
+    {analysis?.status === 'ready' && result && <div className="analysis-match">
+      <small>Tempo match</small>
+      {isReference ? <>
+        <span aria-label={'Reference tempo ' + song.name}>
+          {bpm === null ? 'Reference tempo unknown' : 'Reference ' + bpmText(bpm) + ' BPM'}
+        </span>
+        <small>Other source songs match this tempo.</small>
+      </> : bpm === null || referenceBpm === null ? <>
+        <span>Tempo match unavailable until both BPMs are known.</span>
+      </> : tempoMatch?.status === 'processing' ? <>
+        <span aria-label={'Tempo match status ' + song.name}>
+          Matching {song.name} to {bpmText(referenceBpm)} BPM…
+        </span>
+      </> : tempoMatch?.status === 'applied' ? <>
+        <span aria-label={'Tempo match ' + song.name}>
+          Matched to {bpmText(tempoMatch.targetBpm)} BPM (×{tempoMatch.ratio.toFixed(3)})
+        </span>
+        <button className="analysis-action" aria-label={'Revert tempo match for ' + song.name}
+          onClick={() => onRevertTempo(song.id)}>Revert tempo match</button>
+      </> : <>
+        {tempoMatch?.status === 'failed' &&
+          <p className="analysis-warning">Tempo match failed: {tempoMatch.error ?? 'Unknown error'}</p>}
+        {tempoMatch?.status === 'stale' &&
+          <p className="analysis-warning">Tempo match stale — apply again.</p>}
+        {ratio !== null && <>
+          <span>Target {bpmText(referenceBpm)} BPM · ×{ratio.toFixed(3)}</span>
+          {Math.abs(ratio - 1) > 0.15 &&
+            <small className="analysis-warning">Large stretch — artifacts possible</small>}
+          <button className="analysis-action" aria-label={'Match tempo for ' + song.name}
+            onClick={() => onMatchTempo(song.id)}>
+            {tempoMatch?.status === 'failed' ? 'Retry tempo match' : 'Match tempo'}
+          </button>
+        </>}
+      </>}
+    </div>}
+    {analysis?.status === 'ready' && result &&
+      <KeyMatchSection song={song} stems={stems} reference={referenceSong}
+        onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />}
   </article>
 }
 
-export function AnalysisPanel({ songs, onManualBpm, onManualKey, onRetry }: {
+export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
+  onMatchTempo, onRevertTempo, onApplyKeyMatch, onRevertKeyMatch }: {
   songs: Song[]
+  stems: Stem[]
   onManualBpm: (songId: string, value: number | undefined) => void
   onManualKey: (songId: string, key: KeyInfo | undefined) => void
   onRetry: (songId: string) => void
+  onMatchTempo: (songId: string) => void
+  onRevertTempo: (songId: string) => void
+  onApplyKeyMatch: (plan: KeyMatchPlan) => void
+  onRevertKeyMatch: (songId: string) => void
 }) {
   if (!songs.length) return null
+  const reference = songs[0]
+  const referenceBpm = effectiveBpm(reference.analysis)
   return <section className="analysis-panel" aria-label="Song analysis">
     <div className="analysis-title"><small>Song analysis</small>
       <span>Detected tempo, key and beat grid per source song; correct manually if needed.</span></div>
     {songs.map(song => <AnalysisCard key={song.id} song={song} analysis={song.analysis}
-      onManualBpm={onManualBpm} onManualKey={onManualKey} onRetry={onRetry} />)}
+      isReference={song.id === reference.id} referenceSong={reference} referenceBpm={referenceBpm}
+      stems={stems}
+      onManualBpm={onManualBpm} onManualKey={onManualKey} onRetry={onRetry}
+      onMatchTempo={onMatchTempo} onRevertTempo={onRevertTempo}
+      onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />)}
   </section>
 }

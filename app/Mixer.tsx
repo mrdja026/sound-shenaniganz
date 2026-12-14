@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AudioWaveform, Drum, Guitar, MicVocal, Pencil, Piano, Waves, Cable } from 'lucide-react'
-import type { SongAnalysis } from './analysis'
+import type { KeyInfo, SongAnalysis } from './analysis'
+import { nudgeOffset, referenceBeatGrid, snapOffsetToGrid } from './beats'
 import { level, type Mix } from './transport'
 import { Waveform } from './Waveform'
 
@@ -9,8 +10,47 @@ const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
 const icons = new Map(Object.entries({ Vocals: MicVocal, Drums: Drum, Bass: Waves, Guitar, Piano, Other: Cable }))
 let songSerial = 0
 
-export type Song = { id: string, name: string, color: string, offset: number, analysis?: SongAnalysis }
-export type Stem = Mix & { id: string, name: string, buffer: AudioBuffer, song: Song, sound: string }
+export type TempoMatch = {
+  status: 'processing' | 'applied' | 'failed' | 'stale'
+  targetBpm: number
+  sourceBpm: number
+  ratio: number
+  fingerprint: string
+  referenceId: string
+  previousOffset?: number
+  appliedOffset?: number
+  error?: string
+}
+export type KeyMatchScope = 'whole-song-except-drums' | 'vocals-only'
+export type KeyMatch = {
+  status: 'processing' | 'applied' | 'failed' | 'stale'
+  scope: KeyMatchScope
+  semitones: number
+  targetKey: KeyInfo
+  sourceKeyLabel: string
+  referenceId: string
+  targetSongId: string
+  fingerprint: string
+  targetFingerprint: string
+  error?: string
+}
+export type Song = {
+  id: string
+  name: string
+  color: string
+  offset: number
+  analysis?: SongAnalysis
+  tempoMatch?: TempoMatch
+  keyMatch?: KeyMatch
+}
+export type Stem = Mix & {
+  id: string
+  name: string
+  buffer: AudioBuffer
+  originalBuffer: AudioBuffer
+  song: Song
+  sound: string
+}
 
 export function newSong(songs: Song[], name: string): Song {
   const used = new Set(songs.map(song => song.color))
@@ -63,20 +103,21 @@ function Assignment({ stem, songs, groups, apply, close }: {
   </dialog>
 }
 
-function SongManagement({ song, change, remove, close }: {
-  song: Song, change: (offset: number) => void, remove: () => void, close: () => void
+function SongManagement({ song, change, remove, snapOffset, close }: {
+  song: Song, change: (offset: number) => void, remove: () => void,
+  snapOffset: (offset: number) => number, close: () => void
 }) {
   const [value, setValue] = useState(String(song.offset))
   return <dialog ref={node => { if (node && !node.open) node.showModal() }} aria-label={'Manage ' + song.name} onCancel={close}>
     <form onSubmit={event => {
       event.preventDefault()
       const offset = Number(value)
-      if (Number.isFinite(offset) && offset >= 0) { change(offset); close() }
+      if (Number.isFinite(offset) && offset >= 0) { change(snapOffset(offset)); close() }
     }}>
       <h2>{song.name}</h2>
       <label>Offset in seconds<input type="number" min="0" step="0.001" required value={value}
         onChange={event => setValue(event.target.value)} /></label>
-      <p>All stems move together. Removing a song keeps its files on disk.</p>
+      <p>All stems move together. Offsets snap to the beat grid while snapping is enabled. Removing a song keeps its files on disk.</p>
       <footer><button type="button" onClick={remove}>Remove song</button>
         <button type="button" onClick={close}>Cancel</button><button className="import">Apply offset</button></footer>
     </form>
@@ -89,18 +130,30 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
 }) {
   const [editing, edit] = useState<number | null>(null)
   const [managing, manage] = useState<Song | null>(null)
+  const [snap, setSnap] = useState(true)
   const [drag, setDrag] = useState<{ song: Song, start: number, x: number, width: number, duration: number } | null>(null)
   const [preview, setPreview] = useState<number | null>(null)
+  const reference = songs[0]
+  const grid = reference ? referenceBeatGrid(reference) : null
+  function moveSong(song: Song, offset: number) {
+    const nextOffset = Math.max(0, Math.round(offset * 1000) / 1000)
+    const replacement = { ...song, offset: nextOffset }
+    update(stems.map(stem => stem.song.id === song.id ? { ...stem, song: replacement } : stem))
+  }
+  function snapped(song: Song, offset: number) {
+    return snap && reference ? snapOffsetToGrid(offset, song, reference) :
+      Math.max(0, Math.round(offset * 1000) / 1000)
+  }
   useEffect(() => {
     if (!drag) return
     let offset = drag.start
     function move(event: PointerEvent) {
-      offset = Math.max(0, Math.round((drag!.start + (event.clientX - drag!.x) / drag!.width * drag!.duration) * 1000) / 1000)
+      const raw = Math.max(0, drag!.start + (event.clientX - drag!.x) / drag!.width * drag!.duration)
+      offset = snapped(drag!.song, raw)
       setPreview(offset)
     }
     function end() {
-      const replacement = { ...drag!.song, offset }
-      update(stems.map(stem => stem.song === drag!.song ? { ...stem, song: replacement } : stem))
+      moveSong(drag!.song, offset)
       setPreview(null)
       setDrag(null)
     }
@@ -108,7 +161,7 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
     return () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end) }
-  }, [drag])
+  }, [drag, snap, reference])
   const soloing = stems.some(stem => stem.solo)
   const groups = [...new Set([...sounds, ...stems.map(stem => stem.sound)])]
   const rows = stems.map((stem, index) => ({ stem, index }))
@@ -118,13 +171,31 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
     update(stems.map((stem, i) => i === index ? { ...stem, ...patch } : stem))
   }
   return <><div className="song-management" aria-label="Song alignment">
-    {songs.map(song => <div className="song-alignment" key={song.name} style={{ color: song.color }}>
+    <div className="beat-toolbar">
+      <button type="button" className="snap-toggle" aria-pressed={snap}
+        aria-label="Snap offsets to beat grid" disabled={loading || !grid}
+        onClick={() => setSnap(value => !value)}>
+        Snap to beat grid {snap ? 'on' : 'off'}
+      </button>
+      <small>{grid ? grid.bpm.toFixed(1) + ' BPM · downbeat ' + grid.anchor.toFixed(2) + ' s' : 'No beat grid available'}</small>
+    </div>
+    {songs.map(song => <div className="song-alignment" key={song.id} style={{ color: song.color }}>
       <button disabled={loading} title={song.name} aria-label={'Manage ' + song.name} onClick={() => manage(song)}><span>{song.name}</span></button>
-      <span aria-label={'Offset ' + song.name}>{(drag?.song === song ? preview ?? song.offset : song.offset).toFixed(2)} s</span>
+      <span aria-label={'Offset ' + song.name}>{(drag?.song.id === song.id ? preview ?? song.offset : song.offset).toFixed(2)} s</span>
       <div className="drag-track">
         <button disabled={loading} className="drag-song" aria-label={'Drag ' + song.name}
-          title="Drag to align song" style={{ left: Math.min(100, 100 * (drag?.song === song ? preview ?? song.offset : song.offset) / duration) + '%' }}
+          title="Drag to align song" style={{ left: Math.min(100, 100 * (drag?.song.id === song.id ? preview ?? song.offset : song.offset) / duration) + '%' }}
           onPointerDown={event => { event.preventDefault(); setDrag({ song, start: song.offset, x: event.clientX, width: event.currentTarget.parentElement!.clientWidth, duration }) }}>↔</button>
+      </div>
+      <div className="nudge-controls">
+        <button type="button" disabled={loading || !grid} aria-label={'Nudge ' + song.name + ' back one beat'}
+          onClick={() => reference && moveSong(song, nudgeOffset(song.offset, reference, 'beat', -1))}>− beat</button>
+        <button type="button" disabled={loading || !grid} aria-label={'Nudge ' + song.name + ' forward one beat'}
+          onClick={() => reference && moveSong(song, nudgeOffset(song.offset, reference, 'beat', 1))}>+ beat</button>
+        <button type="button" disabled={loading || !grid} aria-label={'Nudge ' + song.name + ' back one bar'}
+          onClick={() => reference && moveSong(song, nudgeOffset(song.offset, reference, 'bar', -1))}>− bar</button>
+        <button type="button" disabled={loading || !grid} aria-label={'Nudge ' + song.name + ' forward one bar'}
+          onClick={() => reference && moveSong(song, nudgeOffset(song.offset, reference, 'bar', 1))}>+ bar</button>
       </div>
     </div>)}
   </div><section className="timeline" aria-label="Timeline">
@@ -187,8 +258,9 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
         edit(null)
       }} />}
   </section>
-  {managing && <SongManagement song={managing} close={() => manage(null)}
-    change={offset => { const replacement = { ...managing, offset }; update(stems.map(stem => stem.song === managing ? { ...stem, song: replacement } : stem)) }}
-    remove={() => { update(stems.filter(stem => stem.song !== managing)); manage(null) }} />}
+  {managing && <SongManagement song={managing} snapOffset={offset => snapped(managing, offset)}
+    close={() => manage(null)}
+    change={offset => moveSong(managing, offset)}
+    remove={() => { update(stems.filter(stem => stem.song.id !== managing.id)); manage(null) }} />}
   </>
 }

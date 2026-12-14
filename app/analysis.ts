@@ -69,6 +69,10 @@ export function effectiveKey(analysis?: SongAnalysis) {
   return analysis?.manualKey ?? analysis?.result?.key ?? null
 }
 
+export function songsFromStems(stems: Stem[]) {
+  return [...new Map(stems.map(stem => [stem.song.id, stem.song])).values()]
+}
+
 export function songFingerprint(stems: Stem[], song: Song) {
   return stems.filter(stem => stem.song.id === song.id)
     .map(stem => stem.id + ':' + stem.sound.toLowerCase())
