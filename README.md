@@ -19,7 +19,13 @@ Install the [GPU dependencies](docs/separation-models.md) in `media/bench-env` a
 
 The Vite server sends the song to the local Python process using temporary storage on this PC. The browser writes the WAVs into the selected folder. They remain after reload. Serving only the static build omits the processing service.
 
-Play or pause the whole timeline. Click or drag anywhere on the waveforms to seek. Shorter stems fall silent when they end. Adding WAVs keeps the existing stems and pauses at zero. The player sums stems at unity gain, so start with low speaker volume. The mix can clip.
+## Mix songs
+
+Choose **Add folder** for a directory of WAVs. Each directory containing WAVs becomes a source song. Choose **Add stems** or drop individual WAVs to bring them in together as a new song. Click a colored song name to assign a stem to an existing song, name a new one or correct its sound group. Check the box to rename the song for all its stems.
+
+The timeline groups matching sounds together. Each source song has a consistent color. Use **M** to mute and **S** to solo. While any solos are active, only soloed stems play, including any you previously muted. **Clear solos** returns to the mute settings. Each slider ranges from silence to 150% with 100% at unity gain. Start with low speaker volume because the mix can clip.
+
+Click or drag anywhere on the waveforms to seek. Shorter stems fall silent when they end. Adding WAVs keeps existing levels, mutes and solos and pauses playback at zero.
 
 ## Verification
 

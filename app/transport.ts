@@ -1,5 +1,12 @@
+export type Mix = { muted: boolean, solo: boolean, volume: number }
+
+export function level(stem: Mix, soloing: boolean) {
+  return (soloing ? stem.solo : !stem.muted) ? stem.volume : 0
+}
+
 export class Transport {
-  private nodes: AudioBufferSourceNode[] = []
+  private nodes: { source: AudioBufferSourceNode, gain: GainNode, index: number }[] = []
+  private levels: number[] = []
   private offset = 0
   private start = 0
   readonly duration: number
@@ -17,25 +24,38 @@ export class Transport {
     return this.nodes.length > 0 && this.position < this.duration
   }
 
+  setMix(mix: Mix[]) {
+    const soloing = mix.some(stem => stem.solo)
+    this.levels = mix.map(stem => level(stem, soloing))
+    const now = this.context.currentTime
+    for (const { gain, index } of this.nodes) {
+      gain.gain.setTargetAtTime(this.levels[index], now, 0.003)
+    }
+  }
+
   play() {
     if (this.playing || !this.duration) return
     if (this.position >= this.duration) this.seek(0)
-    this.nodes = this.stems.filter(stem => stem.duration > this.offset).map(buffer => {
+    this.nodes = this.stems.flatMap((buffer, index) => {
+      if (buffer.duration <= this.offset) return []
       const source = this.context.createBufferSource()
       source.buffer = buffer
-      source.connect(this.context.destination)
-      return source
+      const gain = this.context.createGain()
+      gain.gain.value = this.levels[index] ?? 1
+      source.connect(gain).connect(this.context.destination)
+      return [{ source, gain, index }]
     })
     // Schedule the complete set against one clock, ahead of the next live render block.
     this.start = this.context.currentTime + (this.context instanceof AudioContext ? 0.02 : 0)
-    for (const node of this.nodes) node.start(this.start, this.offset)
+    for (const { source } of this.nodes) source.start(this.start, this.offset)
   }
 
   pause() {
     this.offset = this.position
-    for (const node of this.nodes) {
-      node.stop()
-      node.disconnect()
+    for (const { source, gain } of this.nodes) {
+      source.stop()
+      source.disconnect()
+      gain.disconnect()
     }
     this.nodes = []
   }

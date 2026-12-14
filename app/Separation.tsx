@@ -11,7 +11,7 @@ declare global {
 export function Separation({ busy, setBusy, add }: {
   busy: boolean
   setBusy: (busy: boolean) => void
-  add: (files: File[]) => Promise<void>
+  add: (files: File[], sourceName: string) => Promise<void>
 }) {
   const input = useRef<HTMLInputElement>(null)
   const [source, setSource] = useState<File>()
@@ -43,7 +43,7 @@ export function Separation({ busy, setBusy, add }: {
       const missing = ['vocals', 'guitar', 'bass', 'drums', 'other', 'piano']
         .filter(stem => !result.files.some(file => file.name === stem + '.wav') && !result.failed.includes(stem + '.wav'))
       setStatus('Loading saved stems')
-      await add(result.files)
+      await add(result.files, source.name.replace(/\.[^.]+$/, ''))
       setStatus('Saved to ' + result.path + '. ' +
         (result.failed.length ? 'Could not save: ' + result.failed.join(', ') + '. ' : '') +
         (missing.length ? 'Missing stems: ' + missing.join(', ') + '. ' : '') +

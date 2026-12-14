@@ -39,7 +39,7 @@ test('GPU separation saves a new song folder and loads the saved WAVs at zero', 
   await page.getByRole('button', { name: 'Separate song' }).click()
   await expect(page.getByRole('status')).toContainText('example (2)', { timeout: 90000 })
   await expect(page.getByRole('img')).toHaveCount(6)
-  await expect(page.getByRole('slider')).toHaveValue('0')
+  await expect(page.getByRole('slider', { name: 'Seek' })).toHaveValue('0')
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
   expect(await page.evaluate(async () => {
     const root = await navigator.storage.getDirectory()

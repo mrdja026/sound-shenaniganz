@@ -1,0 +1,131 @@
+import { useState } from 'react'
+import { Pencil } from 'lucide-react'
+import { level, type Mix } from './transport'
+import { Waveform } from './Waveform'
+
+const colors = ['#ff855f', '#7ad9bb', '#ac97fa', '#f9ce81', '#91bdf3', '#f398b7']
+const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
+
+export type Song = { name: string, color: string }
+export type Stem = Mix & { name: string, buffer: AudioBuffer, song: Song, sound: string }
+
+export function newSong(songs: Song[], name: string): Song {
+  const used = new Set(songs.map(song => song.color))
+  let color = colors.find(color => !used.has(color))
+  for (let i = colors.length; !color; i++) {
+    const candidate = 'hsl(' + (i * 137.51 % 360) + ' 75% 70%)'
+    if (!used.has(candidate)) color = candidate
+  }
+  let label = name
+  for (let i = 2; songs.some(song => song.name === label); i++) label = name + ' (' + i + ')'
+  return { name: label, color }
+}
+
+export function soundOf(name: string, stems: Stem[]) {
+  const base = name.replace(/\.wav$/i, '').trim()
+  const words = base.toLowerCase().split(/[^a-z]+/)
+  return sounds.find(sound => words.includes(sound.toLowerCase()))
+    ?? stems.find(stem => stem.sound.toLowerCase() === base.toLowerCase())?.sound
+    ?? (base || 'Other')
+}
+
+function Assignment({ stem, songs, groups, apply, close }: {
+  stem: Stem, songs: Song[], groups: string[],
+  apply: (song: Song, sound: string, rename: boolean) => void, close: () => void
+}) {
+  const [name, setName] = useState(stem.song.name)
+  const [sound, setSound] = useState(stem.sound)
+  const [all, setAll] = useState(false)
+
+  return <dialog ref={node => {
+    if (node && !node.open) node.showModal()
+  }} aria-label="Assign stem" onCancel={close}>
+    <form onSubmit={e => {
+      e.preventDefault()
+      const song = songs.find(song => song.name === name.trim())
+        ?? (all ? { ...stem.song, name: name.trim() } : newSong(songs, name.trim()))
+      apply(song, sound.trim(), all)
+    }}>
+      <h2>Assign stem</h2>
+      <p>{stem.name}</p>
+      <label>Song name<input list="songs" value={name} onChange={e => setName(e.target.value)} /></label>
+      <datalist id="songs">{songs.map(song => <option key={song.name} value={song.name} />)}</datalist>
+      <label className="all"><input type="checkbox" checked={all} onChange={e => setAll(e.target.checked)} />
+        Apply song name to all stems from {stem.song.name}</label>
+      <label>Sound group<input list="sounds" value={sound} onChange={e => setSound(e.target.value)} /></label>
+      <datalist id="sounds">{groups.map(group => <option key={group} value={group} />)}</datalist>
+      <footer><button type="button" onClick={close}>Cancel</button>
+        <button className="import" disabled={!name.trim() || !sound.trim()}>Apply</button></footer>
+    </form>
+  </dialog>
+}
+
+export function Mixer({ stems, update, duration, position, seek, loading, clock }: {
+  stems: Stem[], update: (next: Stem[]) => void, duration: number, position: number,
+  seek: (seconds: number) => void, loading: boolean, clock: (seconds: number) => string
+}) {
+  const [editing, edit] = useState<number | null>(null)
+  const songs = [...new Set(stems.map(stem => stem.song))]
+  const soloing = stems.some(stem => stem.solo)
+  const groups = [...new Set([...sounds, ...stems.map(stem => stem.sound)])]
+  const rows = stems.map((stem, index) => ({ stem, index }))
+    .sort((a, b) => groups.indexOf(a.stem.sound) - groups.indexOf(b.stem.sound)
+      || songs.indexOf(a.stem.song) - songs.indexOf(b.stem.song))
+  function change(index: number, patch: Partial<Mix>) {
+    update(stems.map((stem, i) => i === index ? { ...stem, ...patch } : stem))
+  }
+  return <section className="timeline" aria-label="Timeline">
+    <div className="labels">
+      <div className="mix-heading"><small>Sound / Song</small>
+        {soloing && <button disabled={loading} onClick={() => update(stems.map(stem => ({ ...stem, solo: false })))}>
+          Clear solos</button>}
+      </div>
+      {rows.map(({ stem, index }, i) => {
+        const label = stem.song.name + ' ' + stem.name
+        const percent = Math.round(stem.volume * 100)
+        return <div key={index} className="label" style={{ color: stem.song.color }}>
+          <div className="identity">
+            {rows[i - 1]?.stem.sound !== stem.sound && <small title={stem.sound}>{stem.sound}</small>}
+            <button disabled={loading} title={'Assign ' + label} aria-label={'Assign ' + label} onClick={() => edit(index)}>
+              <b>{stem.song.name}</b><Pencil size={12} />
+            </button>
+            <span title={stem.name}>{stem.name}</span>
+          </div>
+          <div className="controls">
+            <button disabled={loading} className="mute" title="Mute" aria-label={'Mute ' + label} aria-pressed={stem.muted}
+              onClick={() => change(index, { muted: !stem.muted })}>M</button>
+            <button disabled={loading} className="solo" title="Solo" aria-label={'Solo ' + label} aria-pressed={stem.solo}
+              onClick={() => change(index, { solo: !stem.solo })}>S</button>
+            <input disabled={loading} type="range" aria-label={'Volume ' + label} min="0" max="150"
+              value={percent} aria-valuetext={percent + '%'}
+              onChange={e => change(index, { volume: e.target.valueAsNumber / 100 })} />
+            <span>{percent}%</span>
+          </div>
+        </div>
+      })}
+    </div>
+    <div className="lanes">
+      <div className="ruler">{Array.from({ length: 8 }, (_, i) =>
+        <small key={i}>{clock(i * duration / 8)}</small>)}</div>
+      {rows.map(({ stem, index }) => <div className="row" key={index}
+        style={{ color: stem.song.color, opacity: level(stem, soloing) ? 1 : 0.22 }}>
+        <Waveform key={stem.song.color} buffer={stem.buffer} name={stem.name} duration={duration} />
+      </div>)}
+      <div className="head" style={{ left: position * 100 / duration + '%' }} />
+      <input type="range" aria-label="Seek" aria-valuetext={clock(position)}
+        min={0} max={duration} step="any" value={position} disabled={loading}
+        onChange={e => seek(e.target.valueAsNumber)} />
+    </div>
+    {editing !== null && <Assignment stem={stems[editing]} songs={songs} groups={groups}
+      close={() => edit(null)} apply={(song, sound, all) => {
+        const selected = stems[editing]
+        const group = groups.find(group => group.toLowerCase() === sound.toLowerCase()) ?? sound
+        update(stems.map(stem => {
+          if (stem === selected) return { ...stem, song, sound: group }
+          if (all && stem.song === selected.song) return { ...stem, song }
+          return stem
+        }))
+        edit(null)
+      }} />}
+  </section>
+}

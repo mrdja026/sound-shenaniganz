@@ -2,19 +2,16 @@ import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AudioLines, FolderOpen, Pause, Play, SkipBack, Upload } from 'lucide-react'
 import { Transport } from './transport'
-import { Waveform } from './Waveform'
+import { Mixer, newSong, soundOf, type Stem, type Song } from './Mixer'
 import { Separation } from './Separation'
 import './style.css'
 
-const colors = ['#ff855f', '#f9ce81', '#ac97fa', '#7ad9bb', '#91bdf3', '#f398b7']
-const stemColor = (index: number) => colors[index % colors.length]
 const digits = (n: number) => String(Math.floor(n)).padStart(2, '0')
 const clock = (s: number) => digits(s / 60) + ':' + digits(s % 60)
 
-type Stem = { name: string, buffer: AudioBuffer }
-
 function App() {
   const input = useRef<HTMLInputElement>(null)
+  const folder = useRef<HTMLInputElement>(null)
   const audio = useRef<AudioContext | null>(null)
   const playbackRequest = useRef(0)
   const transport = useRef<Transport | null>(null)
@@ -42,13 +39,20 @@ function App() {
     return () => cancelAnimationFrame(frame)
   }, [playing])
 
-  async function add(files: File[]) {
+  function update(next: Stem[]) {
+    transport.current?.setMix(next)
+    setStems(next)
+  }
+
+  async function add(files: File[], sourceName?: string) {
     if (!files.length || loading) return
     setError('')
     playbackRequest.current++
     transport.current?.pause()
     refresh()
     const next = [...stems]
+    const songs = [...new Set(stems.map(stem => stem.song))]
+    const imported = new Map<string, Song>()
     const invalid = []
     try {
       const context = audio.current ??= new AudioContext()
@@ -57,7 +61,16 @@ function App() {
         try {
           if (!/\.wav$/i.test(file.name)) throw new Error()
           const buffer = await context.decodeAudioData(await file.arrayBuffer())
-          next.push({ name: file.name, buffer })
+          const path = file.webkitRelativePath.split('/').slice(0, -1)
+          const key = path.join('/')
+          let song = imported.get(key)
+          if (!song) {
+            const folderName = path.at(-1)?.toLowerCase() === 'stems' ? path.at(-2) : path.at(-1)
+            song = newSong(songs, sourceName || folderName || 'Song ' + (songs.length + 1))
+            songs.push(song)
+            imported.set(key, song)
+          }
+          next.push({ name: file.name, buffer, song, sound: soundOf(file.name, next), volume: 1, muted: false, solo: false })
         } catch {
           invalid.push(file.name)
         }
@@ -65,7 +78,7 @@ function App() {
       if (invalid.length) setError('Could not open as WAV: ' + invalid.join(', '))
       if (next.length > stems.length) {
         transport.current = new Transport(context, next.map(stem => stem.buffer))
-        setStems(next)
+        update(next)
         refresh()
       }
     } catch {
@@ -105,8 +118,20 @@ function App() {
       void add(Array.from(e.target.files ?? []))
       e.target.value = ''
     }} />
+    <input hidden type="file" aria-label="Stem folder" ref={node => {
+      folder.current = node
+      if (node) node.webkitdirectory = true
+    }} onChange={e => {
+      const files = Array.from(e.target.files ?? []).filter(file => /\.wav$/i.test(file.name))
+      if (files.length) void add(files)
+      else setError('No WAV stems found in this folder.')
+      e.target.value = ''
+    }} />
     <header>
       <div className="brand"><AudioLines size={34} strokeWidth={3} />Sound Shenaniganz</div>
+      <button className="folder" disabled={!!loading || separating} onClick={() => folder.current?.click()}>
+        <FolderOpen size={18} /> Add folder
+      </button>
       <button className="import" disabled={!!loading || separating} onClick={() => input.current?.click()}>
         <FolderOpen size={18} /> Add stems
       </button>
@@ -129,25 +154,8 @@ function App() {
       <Upload size={34} /><strong>Drop WAV stems here</strong>
       <span>or click to select files from your computer</span>
     </button> :
-    <section className="timeline" aria-label="Timeline">
-      <div className="labels">
-        <small>Stem</small>
-        {stems.map(({ name }, i) => <div className="label" key={i} style={{ color: stemColor(i) }}>
-          <small>{digits(i + 1)}</small><b title={name}>{name}</b>
-        </div>)}
-      </div>
-      <div className="lanes">
-        <div className="ruler">{Array.from({ length: 8 }, (_, i) =>
-          <small key={i}>{clock(i * duration / 8)}</small>)}</div>
-        {stems.map((stem, i) => <div className="row" key={i} style={{ color: stemColor(i) }}>
-          <Waveform {...stem} duration={duration} />
-        </div>)}
-        <div className="head" style={{ left: position * 100 / duration + '%' }} />
-        <input type="range" aria-label="Seek" aria-valuetext={clock(position)}
-          min={0} max={duration} step="any" value={position} disabled={!!loading}
-          onChange={e => seek(e.target.valueAsNumber)} />
-      </div>
-    </section>}
+    <Mixer stems={stems} update={update} duration={duration} position={position} seek={seek}
+      clock={clock} loading={!!loading || separating} />}
   </main>
 }
 

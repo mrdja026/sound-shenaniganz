@@ -69,7 +69,7 @@ test('finishes at the longest stem and resets when new material is added', async
   await page.goto('/')
   const input = page.locator('input[type=file][multiple]')
   await input.setInputFiles([wave('short.wav', 1), wave('second.wav', 2)])
-  const seek = page.getByRole('slider')
+  const seek = page.getByRole('slider', { name: 'Seek' })
   const play = page.getByRole('button', { name: 'Play', exact: true })
   await play.click()
   await expect(seek).toHaveValue('2')
