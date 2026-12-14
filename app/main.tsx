@@ -1,6 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AudioLines, FolderOpen, Pause, Play, SkipBack, Upload } from 'lucide-react'
+import { FolderOpen, Pause, Play, SkipBack, Plus, Layers3 } from 'lucide-react'
+import '@fontsource-variable/space-grotesk'
+import '@fontsource/ibm-plex-mono/latin-500.css'
+import { Orbit, Ribbons } from './Orbit'
 import { Transport } from './transport'
 import { Mixer, newSong, soundOf, type Stem, type Song } from './Mixer'
 import { Separation } from './Separation'
@@ -22,6 +25,7 @@ function App() {
   const [position, setPosition] = useState(0)
   const [playing, setPlaying] = useState(false)
   const duration = transport.current?.duration ?? 0
+  const songs = useMemo(() => [...new Set(stems.map(stem => stem.song))], [stems])
 
   function refresh() {
     setPosition(transport.current?.position ?? 0)
@@ -51,7 +55,7 @@ function App() {
     transport.current?.pause()
     refresh()
     const next = [...stems]
-    const songs = [...new Set(stems.map(stem => stem.song))]
+    const available = [...songs]
     const imported = new Map<string, Song>()
     const invalid = []
     try {
@@ -66,8 +70,8 @@ function App() {
           let song = imported.get(key)
           if (!song) {
             const folderName = path.at(-1)?.toLowerCase() === 'stems' ? path.at(-2) : path.at(-1)
-            song = newSong(songs, sourceName || folderName || 'Song ' + (songs.length + 1))
-            songs.push(song)
+            song = newSong(available, sourceName || folderName || 'Song ' + (available.length + 1))
+            available.push(song)
             imported.set(key, song)
           }
           next.push({ name: file.name, buffer, song, sound: soundOf(file.name, next), volume: 1, muted: false, solo: false })
@@ -110,7 +114,7 @@ function App() {
     refresh()
   }
 
-  return <main onDragOver={e => e.preventDefault()} onDrop={e => {
+  return <main className={playing ? 'playing' : ''} onDragOver={e => e.preventDefault()} onDrop={e => {
     e.preventDefault()
     if (!separating) void add(Array.from(e.dataTransfer.files))
   }}>
@@ -128,12 +132,13 @@ function App() {
       e.target.value = ''
     }} />
     <header>
-      <div className="brand"><AudioLines size={34} strokeWidth={3} />Sound Shenaniganz</div>
+      <div className="brand"><Orbit id="logo" /><div>Sound <span>Shenaniganz</span></div></div>
+      {duration > 0 && <div className="header-art"><Ribbons compact /></div>}
       <button className="folder" disabled={!!loading || separating} onClick={() => folder.current?.click()}>
         <FolderOpen size={18} /> Add folder
       </button>
       <button className="import" disabled={!!loading || separating} onClick={() => input.current?.click()}>
-        <FolderOpen size={18} /> Add stems
+        <Plus size={19} /> Add stems
       </button>
     </header>
     <Separation busy={separating || !!loading} setBusy={setSeparating} add={add} />
@@ -146,15 +151,21 @@ function App() {
       </button>
       <div className="time">{clock(position)}<span>.{digits(position * 100 % 100)}</span></div>
       <small>/ {clock(duration)}</small>
-      <small className="count">{stems.length} {stems.length === 1 ? 'stem' : 'stems'}</small>
+      <div className="legend" aria-label="Source songs">
+        {songs.map(song => <span key={song.name} title={song.name} style={{ color: song.color }}>{song.name}</span>)}
+      </div>
+      <div className="count"><Layers3 size={16} /><small>{stems.length} {stems.length === 1 ? 'stem' : 'stems'}</small></div>
+      {duration > 0 && <div className="progress" aria-hidden="true" style={{ transform: 'scaleX(' + position / duration + ')' }} />}
     </section>
     {error && <p role="alert">{error}</p>}
     {loading && !separating && <p role="status">Opening {loading}…</p>}
     {!duration ? <button className="empty" disabled={!!loading || separating} onClick={() => input.current?.click()}>
-      <Upload size={34} /><strong>Drop WAV stems here</strong>
+      <Ribbons />
+      <Orbit id="record" />
+      <strong>Drop WAV stems here</strong>
       <span>or click to select files from your computer</span>
     </button> :
-    <Mixer stems={stems} update={update} duration={duration} position={position} seek={seek}
+    <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
       clock={clock} loading={!!loading || separating} />}
   </main>
 }

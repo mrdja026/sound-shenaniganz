@@ -71,13 +71,13 @@ export function Separation({ busy, setBusy, add }: {
         <small>Source song</small>
         <button disabled={busy} onClick={() => input.current?.click()}><FileAudio size={18} />
           {source ? 'Change song' : 'Choose song'}</button>
-        <span>{source?.name ?? 'MP3, WAV or FLAC'}</span>
+        <span title={source?.name}>{source?.name ?? 'MP3, WAV or FLAC'}</span>
       </div>
       <div>
         <small>Output folder</small>
         <button disabled={busy} onClick={chooseFolder}><FolderOpen size={18} />
           {folder ? 'Change folder' : 'Choose output folder'}</button>
-        {folder && <span>{folder.name}</span>}
+        <span title={folder?.name}>{folder?.name ?? 'Not selected'}</span>
       </div>
       <button className="import" disabled={!source || !folder || busy} onClick={run}><Scissors size={17} />Separate song</button>
     </div>

@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { Pencil } from 'lucide-react'
+import { AudioWaveform, Drum, Guitar, MicVocal, Pencil, Piano, Waves, Cable } from 'lucide-react'
 import { level, type Mix } from './transport'
 import { Waveform } from './Waveform'
 
 const colors = ['#ff855f', '#7ad9bb', '#ac97fa', '#f9ce81', '#91bdf3', '#f398b7']
 const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
+const icons = new Map(Object.entries({ Vocals: MicVocal, Drums: Drum, Bass: Waves, Guitar, Piano, Other: Cable }))
 
 export type Song = { name: string, color: string }
 export type Stem = Mix & { name: string, buffer: AudioBuffer, song: Song, sound: string }
@@ -60,12 +61,11 @@ function Assignment({ stem, songs, groups, apply, close }: {
   </dialog>
 }
 
-export function Mixer({ stems, update, duration, position, seek, loading, clock }: {
-  stems: Stem[], update: (next: Stem[]) => void, duration: number, position: number,
+export function Mixer({ stems, songs, update, duration, position, seek, loading, clock }: {
+  stems: Stem[], songs: Song[], update: (next: Stem[]) => void, duration: number, position: number,
   seek: (seconds: number) => void, loading: boolean, clock: (seconds: number) => string
 }) {
   const [editing, edit] = useState<number | null>(null)
-  const songs = [...new Set(stems.map(stem => stem.song))]
   const soloing = stems.some(stem => stem.solo)
   const groups = [...new Set([...sounds, ...stems.map(stem => stem.sound)])]
   const rows = stems.map((stem, index) => ({ stem, index }))
@@ -83,9 +83,12 @@ export function Mixer({ stems, update, duration, position, seek, loading, clock 
       {rows.map(({ stem, index }, i) => {
         const label = stem.song.name + ' ' + stem.name
         const percent = Math.round(stem.volume * 100)
+        const Icon = icons.get(stem.sound) ?? AudioWaveform
+        const first = rows[i - 1]?.stem.sound !== stem.sound
         return <div key={index} className="label" style={{ color: stem.song.color }}>
+          <div className="instrument" title={stem.sound}>{first ? <Icon size={17} /> : <i />}</div>
           <div className="identity">
-            {rows[i - 1]?.stem.sound !== stem.sound && <small title={stem.sound}>{stem.sound}</small>}
+            {first && <small title={stem.sound}>{stem.sound}</small>}
             <button disabled={loading} title={'Assign ' + label} aria-label={'Assign ' + label} onClick={() => edit(index)}>
               <b>{stem.song.name}</b><Pencil size={12} />
             </button>
@@ -98,6 +101,7 @@ export function Mixer({ stems, update, duration, position, seek, loading, clock 
               onClick={() => change(index, { solo: !stem.solo })}>S</button>
             <input disabled={loading} type="range" aria-label={'Volume ' + label} min="0" max="150"
               value={percent} aria-valuetext={percent + '%'}
+              style={{ backgroundSize: (percent / 1.5) + '% 100%' }}
               onChange={e => change(index, { volume: e.target.valueAsNumber / 100 })} />
             <span>{percent}%</span>
           </div>
