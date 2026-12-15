@@ -38,6 +38,7 @@ function App() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
   const [separating, setSeparating] = useState(false)
+  const [libraryRevision, setLibraryRevision] = useState(0)
   const [pendingFiles, setPendingFiles] = useState<File[]>([])
   const [importName, setImportName] = useState('')
   const [position, setPosition] = useState(0)
@@ -703,8 +704,8 @@ function App() {
         <Plus size={19} /> Add stems
       </button>
     </header>
-    <Separation busy={separating || !!loading} setBusy={setSeparating} add={add} />
-    <Library busy={separating || !!loading} add={addLibrary} />
+    <Separation busy={separating || !!loading} setBusy={setSeparating} onSaved={() => setLibraryRevision(value => value + 1)} />
+    <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} />
     <section className="transport" aria-label="Playback">
       <button aria-label="Return to start" disabled={!duration || !!loading} onClick={() => seek(0)}>
         <SkipBack fill="currentColor" size={19} />

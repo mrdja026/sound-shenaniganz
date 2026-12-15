@@ -52,12 +52,11 @@ If setup fails, check [the validated model and hardware notes](docs/separation-m
 ## Separate a song
 
 1. In the app, click **Choose song** and select an MP3, WAV or FLAC.
-2. Click **Choose output folder** and grant write access to the selected folder.
-3. Click **Separate song**. The app writes the generated WAV stems into a named subfolder, then loads them into the timeline.
+2. Click **Separate song**. The app saves the generated WAV stems in a song folder in the library without changing the timeline.
 
 The first run downloads model weights and can take longer. Keep the app open while it processes. You can also import an existing WAV folder with **Add folder**, or add individual WAV files with **Add stems**.
 
-The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library remains available after restart while the timeline starts empty. For now, separating a new song still uses the output-folder flow above.
+The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library remains available after restart while the timeline starts empty. Edit a song's title and artist from its library entry.
 
 ## Run tests and build
 
@@ -78,10 +77,9 @@ npm test
 Install the dependencies above in `media/bench-env` and put FFmpeg and ffprobe on PATH. The first run downloads the model if needed and verifies its SHA-256. Keep the local server running.
 
 1. Click **Choose song** and select one MP3, WAV or FLAC.
-2. Click **Choose output folder** and grant write access. The browser displays the folder name. Select **Change folder** to choose another destination.
-3. Click **Separate song**. Keep the tab open until the WAVs are saved. Each run creates a song subfolder, adding a number if the name is taken. The player adds the stems and pauses at zero.
+2. Click **Separate song**. Keep the tab open until the WAVs are saved in the library. Each run creates a song subfolder, adding a number if the name is taken. Add stems to the timeline when you are ready.
 
-The Vite server sends the song to the local Python process using temporary storage on this PC. The browser writes the WAVs into the selected folder. They remain after reload. Serving only the static build omits the processing service.
+The Vite server sends the song to the local Python process using temporary storage on this PC, then saves the WAVs in the library. They remain after reload. Serving only the static build omits the processing service.
 
 ## Mix songs
 
@@ -103,5 +101,5 @@ The output meter shows the peak during playback. **CLIP** indicates a detected p
 
 - `npm run build` checks TypeScript and builds the app in `app/dist`.
 - `npm test` runs the browser and sample timing tests using installed Google Chrome and a temporary local server on port 5174. The tests generate their own audio.
-- In PowerShell, set `$env:TEST_GPU='1'` before `npm test` to include the real GPU through the browser. The test substitutes a temporary browser directory for the native folder dialog.
+- In PowerShell, set `$env:TEST_GPU='1'` before `npm test` to include a real GPU separation through the browser, using an isolated temporary library.
 - [GPU validation](docs/separation-models.md) covers the separate Windows command for generating stems and its integration test.
