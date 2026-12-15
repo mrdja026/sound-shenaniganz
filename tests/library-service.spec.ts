@@ -77,7 +77,7 @@ test('discovers library files and preserves their identity across service restar
     expect((await (await fetch(base, { headers })).json()).songs).toEqual(first.songs)
     expect(JSON.parse(await readFile(join(root, 'library.json'), 'utf8')).version).toBe(1)
     await rm(join(song, 'vocals.wav'))
-    expect((await (await fetch(base, { headers })).json()).songs).toEqual([])
+    expect((await (await fetch(base, { headers })).json()).songs[0]).toMatchObject({ id: first.songs[0].id, stems: [{ id: first.songs[0].stems[0].id, missing: true }] })
     await writeFile(join(song, 'vocals.wav'), wave('vocals.wav', 1).buffer)
     expect((await (await fetch(base, { headers })).json()).songs).toEqual(first.songs)
     await writeFile(join(root, 'library.json'), '{ invalid')

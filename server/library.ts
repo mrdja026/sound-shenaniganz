@@ -1,18 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream, createWriteStream } from 'node:fs'
-import { copyFile, link, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile, realpath, stat } from 'node:fs/promises'
+import { copyFile, link, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile, realpath, stat, lstat, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { lock } from 'proper-lockfile'
 import type { Connect } from 'vite'
 import { separationJob } from './separation'
 import type { SongAnalysis } from '../app/analysis'
 import { keyByLabel } from '../app/analysis'
 
-type Stem = { id: string, name: string, path: string, kind?: string, contentHash?: string, hashSignature?: string }
-type Song = { id: string, name: string, path: string, stems: Stem[], unidentified?: Stem[], artist?: string, duration?: number, sourceHash?: string, sourceName?: string, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string }
+type Stem = { id: string, name: string, path: string, kind?: string, contentHash?: string, hashSignature?: string, missing?: boolean, changed?: boolean, unreadable?: boolean, excluded?: boolean }
+type Song = { id: string, name: string, path: string, stems: Stem[], unidentified?: Stem[], artist?: string, duration?: number, sourceHash?: string, sourceName?: string, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, excluded?: boolean }
 type Index = { version: 1, songs: Song[] }
 type ImportFile = { path: string, name: string, kind: string, hash: string }
 type ImportSession = { name: string, dir: string, files: ImportFile[], folder?: string, saved: { file: ImportFile, name: string }[] }
@@ -20,6 +21,7 @@ const stemName = /^(vocals|drums|bass|guitar|piano|other)\.wav$/i
 const kinds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
 const wavName = /^[^\\/]+\.wav$/i
 const validId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
+const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 
 function validIndex(index: Index) {
   if (!index || index.version !== 1 || !Array.isArray(index.songs)) return false
@@ -150,18 +152,45 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
         const previous = old?.stems.find(stem => stem.path === path)
         const unknown = old?.unidentified?.find(stem => stem.path === path)
         const item = { ...(previous ?? unknown), id: previous?.id ?? unknown?.id ?? randomUUID(), name: file.name, path }
+        delete item.missing
+        delete item.changed
+        delete item.unreadable
         if (previous || stemName.test(file.name)) stems.push(item)
         else unidentified.push(item)
       }
+      for (const previous of old?.stems ?? []) if (!stems.some(stem => stem.id === previous.id)) stems.push({ ...previous, missing: true, unreadable: undefined })
+      for (const previous of old?.unidentified ?? []) if (!unidentified.some(stem => stem.id === previous.id) && !stems.some(stem => stem.id === previous.id)) unidentified.push({ ...previous, missing: true, unreadable: undefined })
       if (stems.length || unidentified.length) {
         let fingerprint: string | undefined
         let analysisError: string | undefined
         try {
-          const parts = await Promise.all([...stems, ...unidentified].map(async stem => [stem.id, stem.kind ?? stem.name.toLowerCase(), await stemHash(join(base, stem.path), stem)].join(':')))
-          fingerprint = createHash('sha256').update(parts.sort().join('|')).digest('hex')
+          const parts = await Promise.all([...stems, ...unidentified].filter(stem => !stem.missing).map(async stem => {
+            const original = [...(old?.stems ?? []), ...(old?.unidentified ?? [])].find(item => item.id === stem.id)
+            let digest: string
+            try { digest = await stemHash(join(base, stem.path), stem) }
+            catch (error) {
+              stem.missing = true
+              stem.unreadable = true
+              analysisError = error instanceof Error ? error.message : 'Could not read song files'
+              return undefined
+            }
+            if (original && ((original.contentHash && original.contentHash !== digest) || (original.missing && !original.contentHash && !original.unreadable))) {
+              stem.contentHash = original.contentHash
+              stem.hashSignature = original.hashSignature
+              stem.missing = true
+              stem.changed = true
+              return undefined
+            }
+            return stem.excluded ? undefined : [stem.id, stem.kind ?? stem.name.toLowerCase(), digest].join(':')
+          }))
+          const available = parts.filter((part): part is string => part !== undefined)
+          fingerprint = available.length ? createHash('sha256').update(available.sort().join('|')).digest('hex') : undefined
         } catch (error) { analysisError = error instanceof Error ? error.message : 'Could not read song files' }
         songs.push({ ...old, id: old?.id ?? randomUUID(), name: old?.name ?? entry.name, path: entry.name, stems, unidentified, fingerprint, analysisError })
       }
+    }
+    for (const old of index.songs.filter(old => !songs.some(song => song.id === old.id))) {
+      songs.push({ ...old, stems: old.stems.map(stem => ({ ...stem, missing: true, unreadable: undefined })), unidentified: old.unidentified?.map(stem => ({ ...stem, missing: true, unreadable: undefined })), fingerprint: undefined })
     }
     const result: Index = { version: 1, songs }
     const stored: Index = { ...index, songs: [
@@ -177,7 +206,13 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
     return result
   }
   function synchronized<T>(work: () => Promise<T>) {
-    const next = pending.then(work, work)
+    const guarded = async () => {
+      await mkdir(base, { recursive: true })
+      const release = await lock(base, { lockfilePath: join(base, '.library-write-lock'), stale: 60000,
+        retries: { retries: 100, factor: 1, minTimeout: 50, maxTimeout: 50 } })
+      try { return await work() } finally { await release() }
+    }
+    const next = pending.then(guarded, guarded)
     pending = next
     return next
   }
@@ -269,7 +304,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
             const existing = index.songs.find(song => song.path === session.folder)
             const song: Song = { ...existing, id: existing?.id ?? randomUUID(), name: session.name, artist: metadata.artist || existing?.artist, path: session.folder, duration: metadata.duration,
               unidentified: (existing?.unidentified ?? []).filter(stem => !session.saved.some(item => item.name === stem.name)),
-              stems: session.saved.map(({ file, name }) => ({ id: existing?.stems.find(stem => stem.name === name)?.id ?? existing?.unidentified?.find(stem => stem.name === name)?.id ?? randomUUID(), name, path: session.folder + '/' + name, kind: file.kind })) }
+              stems: session.saved.map(({ file, name }) => ({ id: existing?.stems.find(stem => stem.name === name)?.id ?? existing?.unidentified?.find(stem => stem.name === name)?.id ?? randomUUID(), name, path: session.folder + '/' + name, kind: file.kind, contentHash: file.hash })) }
             if (existing) index.songs.splice(index.songs.indexOf(existing), 1, song)
             else index.songs.push(song)
             await writeIndex(index)
@@ -329,7 +364,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
           if (!saved.length) throw new Error('Could not save stems. Check disk space and library access.')
           const existing = index.songs.find(song => song.path === folder)
           const song: Song = { ...existing, id: existing?.id ?? randomUUID(), name: title, path: folder, artist: metadata.artist, duration: metadata.duration, sourceHash: input.hash, sourceName: fallback,
-            stems: saved.map(name => ({ id: existing?.stems.find(stem => stem.name === name)?.id ?? randomUUID(), name, path: folder + '/' + name })) }
+            stems: await Promise.all(saved.map(async name => ({ id: existing?.stems.find(stem => stem.name === name)?.id ?? randomUUID(), name, path: folder + '/' + name, contentHash: await hashFile(join(base, folder, name)) }))) }
           if (existing) index.songs.splice(index.songs.indexOf(existing), 1, song)
           else index.songs.push(song)
           await writeIndex(index)
@@ -411,25 +446,103 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
         })
         return void res.writeHead(found ? 204 : 404).end()
       }
+      const exclusion = /^\/(songs|stems)\/([a-f0-9-]+)\/exclusion$/i.exec(req.url ?? '')
+      if (req.method === 'PUT' && exclusion) {
+        const input = await requestJson(req)
+        if (typeof input.excluded !== 'boolean') return void res.writeHead(400).end()
+        const found = await synchronized(async () => {
+          await scan()
+          const index: Index = JSON.parse(await readFile(indexPath, 'utf8'))
+          const item = exclusion[1] === 'songs' ? index.songs.find(song => song.id === exclusion[2])
+            : index.songs.flatMap(song => [...song.stems, ...(song.unidentified ?? [])]).find(stem => stem.id === exclusion[2])
+          if (!item) return false
+          item.excluded = input.excluded || undefined
+          await writeIndex(index)
+          return true
+        })
+        return void res.writeHead(found ? 204 : 404).end()
+      }
+      const deletion = /^\/(songs|stems)\/([a-f0-9-]+)\/delete$/i.exec(req.url ?? '')
+      if (req.method === 'POST' && deletion) {
+        const input = await requestJson(req)
+        if (input.confirmed !== true || !input.hashes || typeof input.hashes !== 'object' || Array.isArray(input.hashes)) return void res.writeHead(400).end('Deletion requires confirmation of the selected audio.')
+        const result = await synchronized(async () => {
+          await scan()
+          const index: Index = JSON.parse(await readFile(indexPath, 'utf8'))
+          const song = index.songs.find(item => deletion[1] === 'songs' ? item.id === deletion[2] : [...item.stems, ...(item.unidentified ?? [])].some(stem => stem.id === deletion[2]))
+          if (!song) return undefined
+          const targets = [...song.stems, ...(song.unidentified ?? [])].filter(stem => deletion[1] === 'songs' ? !stem.excluded : stem.id === deletion[2])
+          const deleted: string[] = [], failed: string[] = []
+          for (const stem of targets) {
+            try {
+              const folder = join(base, song.path), path = join(folder, stem.name)
+              const folderInfo = await lstat(folder), info = await lstat(path)
+              const actualBase = await realpath(base), actualFolder = await realpath(folder)
+              if (!folderInfo.isDirectory() || folderInfo.isSymbolicLink() || !samePath(actualFolder, join(actualBase, song.path)) || !info.isFile() || info.isSymbolicLink()) throw new Error('Unsafe file path')
+              if (!/^[a-f0-9]{64}$/.test(input.hashes[stem.id] ?? '') || await hashFile(path) !== input.hashes[stem.id]) throw new Error('Audio changed since confirmation; refresh and try again')
+              await unlink(path)
+              deleted.push(stem.name)
+            } catch (error) { failed.push(stem.name + ': ' + (error instanceof Error ? error.message : String(error))) }
+          }
+          return { deleted, failed }
+        })
+        if (!result) return void res.writeHead(404).end()
+        res.setHeader('Content-Type', 'application/json')
+        return void res.end(JSON.stringify(result))
+      }
+      const relink = /^\/relink\/([a-f0-9-]+)$/i.exec(req.url ?? '')
+      if (req.method === 'POST' && relink) {
+        if (req.headers['x-confirm-relink'] !== '1') return void res.writeHead(400).end('Relinking requires confirmation.')
+        const dir = await mkdtemp(join(tmpdir(), 'shenaniganz-relink-'))
+        const source = join(dir, 'replacement.wav')
+        try {
+          await pipeline(req, createWriteStream(source, { flags: 'wx' }))
+          if ((await probe(source)).duration === undefined) return void res.writeHead(400).end('Cannot read WAV audio.')
+          const restored = await synchronized(async () => {
+            const index = await scan()
+            const song = index.songs.find(item => [...item.stems, ...(item.unidentified ?? [])].some(stem => stem.id === relink[1]))
+            const stem = song && [...song.stems, ...(song.unidentified ?? [])].find(item => item.id === relink[1])
+            if (!song || !stem || !stem.missing || stem.changed) return false
+            if (!stem.contentHash) throw new Error('The original audio has no saved fingerprint; recovery requires workspace recovery support.')
+            if (await hashFile(source) !== stem.contentHash) throw new Error('The replacement does not match the original audio. Different replacements require workspace recovery support.')
+            const folder = join(base, song.path)
+            await mkdir(folder, { recursive: false }).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error })
+            const actualBase = await realpath(base)
+            const folderInfo = await lstat(folder)
+            if (!folderInfo.isDirectory() || folderInfo.isSymbolicLink() || !samePath(await realpath(folder), join(actualBase, song.path))) throw new Error('Library folder is not safe for relinking.')
+            await copyStem(source, join(folder, stem.name))
+            await scan()
+            return true
+          })
+          return void res.writeHead(restored ? 204 : 409).end(restored ? undefined : 'Stem is no longer missing.')
+        } finally { await rm(dir, { recursive: true, force: true }) }
+      }
       if (req.method !== 'GET') return void res.writeHead(405).end()
       const index = await synchronized(scan)
       if (req.url === '/' || req.url === '') {
         res.setHeader('Content-Type', 'application/json')
-        return void res.end(JSON.stringify({ songs: index.songs.map(({ id, name, artist, duration, stems, unidentified, fingerprint, analysis, analysisError }) =>
-          ({ id, name, artist, duration, fingerprint, analysis, analysisError, stems: stems.map(({ id, name, kind }) => ({ id, name, kind })),
-            unidentified: (unidentified ?? []).map(({ id, name }) => ({ id, name })) })) }))
+        return void res.end(JSON.stringify({ songs: index.songs.map(({ id, name, artist, duration, stems, unidentified, fingerprint, analysis, analysisError, excluded }) =>
+          ({ id, name, artist, duration, fingerprint, analysis, analysisError, excluded, stems: stems.map(({ id, name, kind, missing, changed, excluded, contentHash }) => ({ id, name, kind, missing, changed, excluded, contentHash })),
+            unidentified: (unidentified ?? []).map(({ id, name, missing, changed, excluded, contentHash }) => ({ id, name, missing, changed, excluded, contentHash })) })) }))
       }
       const match = /^\/stems\/([a-f0-9-]+)$/i.exec(req.url ?? '')
       const stem = index.songs.flatMap(song => [...song.stems, ...(song.unidentified ?? [])]).find(item => item.id === match?.[1])
       if (!stem) return void res.writeHead(404).end()
+      if (stem.missing) return void res.writeHead(404).end('Stem file is missing.')
       const path = resolve(base, stem.path)
       if (relative(base, path).startsWith('..') || dirname(path) === base || basename(path) !== stem.name)
         return void res.writeHead(403).end()
       const actual = await realpath(path)
       const actualBase = await realpath(base)
       if (!actual.startsWith(actualBase + sep)) return void res.writeHead(403).end()
-      res.setHeader('Content-Type', 'audio/wav')
-      await pipeline(createReadStream(actual), res).catch(() => res.destroy())
+      const dir = await mkdtemp(join(tmpdir(), 'shenaniganz-playback-'))
+      const snapshot = join(dir, 'stem.wav')
+      try {
+        await copyFile(actual, snapshot, constants.COPYFILE_EXCL)
+        if (!stem.contentHash || await hashFile(snapshot) !== stem.contentHash) return void res.writeHead(409).end('Stem audio changed while loading; refresh the library.')
+        res.setHeader('Content-Type', 'audio/wav')
+        await pipeline(createReadStream(snapshot), res).catch(() => res.destroy())
+      } finally { await rm(dir, { recursive: true, force: true }) }
     } catch (error) {
       if (!res.headersSent) res.writeHead(500).end(error instanceof Error ? error.message : 'Library unavailable')
       else res.destroy()
