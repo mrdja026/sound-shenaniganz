@@ -47,6 +47,8 @@ export type Song = {
 }
 export type Stem = Mix & {
   id: string
+  libraryStemId?: string
+  librarySongId?: string
   name: string
   buffer: AudioBuffer
   originalBuffer: AudioBuffer

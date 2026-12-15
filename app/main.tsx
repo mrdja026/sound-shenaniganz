@@ -7,6 +7,7 @@ import { Orbit, Ribbons } from './Orbit'
 import { Transport } from './transport'
 import { Mixer, newSong, soundOf, type KeyMatch, type Stem, type Song, type TempoMatch } from './Mixer'
 import { Separation } from './Separation'
+import { Library, type LibrarySong } from './Library'
 import { Meter } from './meter'
 import { renderMix } from './export'
 import { AnalysisPanel } from './AnalysisPanel'
@@ -37,6 +38,7 @@ function App() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
   const [separating, setSeparating] = useState(false)
+  const [libraryRevision, setLibraryRevision] = useState(0)
   const [pendingFiles, setPendingFiles] = useState<File[]>([])
   const [importName, setImportName] = useState('')
   const [position, setPosition] = useState(0)
@@ -48,6 +50,7 @@ function App() {
   const [analysisTick, setAnalysisTick] = useState(0)
   const stemsRef = useRef<Stem[]>([])
   const analysisBusy = useRef(false)
+  const libraryAdding = useRef(false)
   const matchingSongs = useRef(new Set<string>())
   const transformCache = useRef(new Map<string, AudioBuffer>())
   const duration = transport.current?.duration ?? 0
@@ -522,14 +525,14 @@ function App() {
     await recomputeAfterRevert(songId, { keyMatch: undefined })
   }
 
-  async function add(files: File[], sourceName?: string) {
+  async function add(files: File[], sourceName?: string, library?: { songId: string, stemIds: string[], kinds: (string | undefined)[] }) {
     if (!files.length || loading) return
     setError('')
     playbackRequest.current++
     transport.current?.pause()
     refresh()
     const added: Stem[] = []
-    const available = [...songs]
+    const available = [...songsFromStems(stemsRef.current)]
     const imported = new Map<string, Song>()
     const invalid = []
     try {
@@ -538,14 +541,14 @@ function App() {
         setPeak(value)
         if (value >= 1) setClipped(true)
       })
-      for (const file of files) {
+      for (const [fileIndex, file] of files.entries()) {
         setLoading(file.name)
         try {
           if (!/\.wav$/i.test(file.name)) throw new Error()
           const buffer = await context.decodeAudioData(await file.arrayBuffer())
           const path = file.webkitRelativePath.split('/').slice(0, -1)
           const key = path.join('/')
-          let song = imported.get(key)
+          let song = imported.get(key) ?? (library ? stemsRef.current.find(stem => stem.librarySongId === library.songId)?.song : undefined)
           if (!song) {
             const folderName = path.at(-1)?.toLowerCase() === 'stems' ? path.at(-2) : path.at(-1)
             song = newSong(available, sourceName || folderName || 'Song ' + (available.length + 1))
@@ -554,7 +557,8 @@ function App() {
           }
           added.push({
             id: 'stem-' + (++stemSerial), name: file.name, buffer, originalBuffer: buffer, song,
-            sound: soundOf(file.name, [...stemsRef.current, ...added]),
+            librarySongId: library?.songId, libraryStemId: library?.stemIds[fileIndex],
+            sound: library?.kinds[fileIndex] ?? soundOf(file.name, [...stemsRef.current, ...added]),
             volume: 1, muted: false, solo: false,
           })
         } catch {
@@ -574,6 +578,26 @@ function App() {
       setError('Audio unavailable. Check your playback device and try again.')
     } finally {
       setLoading('')
+    }
+  }
+
+  async function addLibrary(song: LibrarySong, requested: LibrarySong['stems']) {
+    if (libraryAdding.current) return
+    const existing = new Set(stemsRef.current.map(stem => stem.libraryStemId))
+    const missing = requested.filter(stem => !existing.has(stem.id))
+    if (!missing.length) return
+    libraryAdding.current = true
+    try {
+      const files = await Promise.all(missing.map(async stem => {
+        const response = await fetch('/api/library/stems/' + encodeURIComponent(stem.id), { headers: { 'X-Stem-Request': '1' } })
+        if (!response.ok) throw new Error('Could not open ' + stem.name)
+        return new File([await response.blob()], stem.name, { type: 'audio/wav' })
+      }))
+      await add(files, song.name, { songId: song.id, stemIds: missing.map(stem => stem.id), kinds: missing.map(stem => stem.kind) })
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error))
+    } finally {
+      libraryAdding.current = false
     }
   }
 
@@ -640,7 +664,7 @@ function App() {
     e.preventDefault()
     if (!separating) importIndividual(Array.from(e.dataTransfer.files))
   }}>
-    <input hidden type="file" accept=".wav" multiple ref={input} onChange={e => {
+    <input hidden type="file" accept=".wav" multiple aria-label="Add timeline stem files" ref={input} onChange={e => {
       importIndividual(Array.from(e.target.files ?? []))
       e.target.value = ''
     }} />
@@ -680,7 +704,8 @@ function App() {
         <Plus size={19} /> Add stems
       </button>
     </header>
-    <Separation busy={separating || !!loading} setBusy={setSeparating} add={add} />
+    <Separation busy={separating || !!loading} setBusy={setSeparating} onSaved={() => setLibraryRevision(value => value + 1)} />
+    <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} />
     <section className="transport" aria-label="Playback">
       <button aria-label="Return to start" disabled={!duration || !!loading} onClick={() => seek(0)}>
         <SkipBack fill="currentColor" size={19} />

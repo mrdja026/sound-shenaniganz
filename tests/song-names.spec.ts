@@ -4,7 +4,7 @@ import { wave } from './wave'
 test('individual stems use the source song name and retain it when truncated', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 })
   await page.goto('/')
-  await page.locator('input[multiple]').setInputFiles(wave('Gimme Shelter - guitar.wav', 2))
+  await page.getByLabel('Add timeline stem files').setInputFiles(wave('Gimme Shelter - guitar.wav', 2))
   const dialog = page.getByRole('dialog', { name: 'Name source song' })
   const name = dialog.getByLabel('Song name')
   await expect(name).toHaveValue('Gimme Shelter')

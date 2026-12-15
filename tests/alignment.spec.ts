@@ -23,7 +23,7 @@ test('offset schedules stems together and seeking into the song preserves timing
 
 test('song offset moves all its stems and removal leaves other songs', async ({ page }) => {
   await page.goto('/')
-  const files = page.locator('input[multiple]')
+  const files = page.getByLabel('Add timeline stem files')
   await files.setInputFiles([wave('bass.wav', 4), wave('drums.wav', 4)])
   await page.getByRole('dialog', { name: 'Name source song' }).getByLabel('Song name').fill('Song 1')
   await page.getByRole('dialog', { name: 'Name source song' }).getByRole('button', { name: 'Add stems' }).click()

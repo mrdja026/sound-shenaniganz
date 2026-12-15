@@ -9,6 +9,7 @@ import type { Connect } from 'vite'
 import { startProcessor } from './python'
 
 const jobs = new Map<string, string>()
+export function separationJob(id: string) { return jobs.get(id) }
 const isStem = (name: string) => /^[a-z]+\.wav$/.test(name)
 let busy = false
 
@@ -37,7 +38,7 @@ function separate(source: string, output: string, update: (text: string) => void
   })
 }
 
-export const separation: Connect.NextHandleFunction = async (req, res) => {
+export function createSeparation(run = separate): Connect.NextHandleFunction { return async (req, res) => {
   // Only the local app can submit audio or retrieve temporary files.
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '') ||
       req.headers['x-stem-request'] !== '1' ||
@@ -72,16 +73,26 @@ export const separation: Connect.NextHandleFunction = async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
     const send = (event: object) => res.write(JSON.stringify(event) + '\n')
     send({ status: 'Preparing separation' })
-    await separate(source, output, status => send({ status }))
+    await run(source, output, status => send({ status }))
     const files = (await readdir(output)).filter(isStem)
     if (!files.length) throw new Error('No stems were generated.')
     send({ token, files })
     setTimeout(() => void cleanup(token), 30 * 60 * 1000).unref()
   } catch (error) {
-    res.write(JSON.stringify({ error: String(error) }) + '\n')
-    await cleanup(token)
+    const dir = jobs.get(token)
+    const files = dir ? await readdir(join(dir, 'stems')).catch(() => []) : []
+    const usable = files.filter(isStem)
+    if (usable.length) {
+      res.write(JSON.stringify({ token, files: usable, warning: 'Separation stopped early: ' + String(error) }) + '\n')
+      setTimeout(() => void cleanup(token), 30 * 60 * 1000).unref()
+    } else {
+      res.write(JSON.stringify({ error: String(error) }) + '\n')
+      await cleanup(token)
+    }
   } finally {
     res.end()
     busy = false
   }
-}
+} }
+
+export const separation = createSeparation()

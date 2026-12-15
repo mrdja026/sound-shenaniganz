@@ -138,6 +138,21 @@ header { min-height: 86px; gap: 12px }
   .playing .brand .grooves, .empty:hover .grooves { animation: spin 4s linear infinite }
   @keyframes spin { to { transform: rotate(360deg) } }
 }
+.library { margin: 16px 0; padding: 16px; border: 1px solid #384153; border-radius: 12px; background: #171d2a; }
+.library-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.library-heading h2 { margin: 0; font-size: 17px; }
+.library-heading input { min-width: 180px; padding: 8px 10px; border: 1px solid #566176; border-radius: 6px; background: #111722; color: #fff; }
+.library-song { margin-top: 10px; padding: 10px; border: 1px solid #384153; border-radius: 8px; }
+.library-song summary { cursor: pointer; font-weight: 600; }
+.library-song summary small { margin-left: 8px; color: #a8b2c3; }
+.library-stems { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.library-actions { display: flex; gap: 8px; }
+.library-import { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.library-import-form { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.library-import-form label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.library-import input, .library-import select, .library-song select { padding: 6px; color: #fff; background: #111722; border: 1px solid #566176; border-radius: 6px; }
+.library-import button, .library-song button { padding: 7px 12px; border: 1px solid #566176; border-radius: 6px; background: #253044; color: #fff; cursor: pointer; }
+.library-actions button { padding: 7px 12px; border: 1px solid #566176; border-radius: 6px; background: #253044; color: #fff; cursor: pointer; }
 .analysis-panel,
 .analysis-card { display: block; min-width: 0 }
 .analysis-panel { margin: 14px 0 12px }

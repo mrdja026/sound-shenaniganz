@@ -32,7 +32,10 @@ app.whenReady().then(async () => {
   process.env.SHENANIGANZ_PROCESSOR = path.join(processorDir, process.platform === 'win32' ? 'processor.exe' : 'processor')
   process.env.NUMBA_CACHE_DIR = path.join(data, 'numba-cache')
   process.env.PATH = ffmpegDir + path.delimiter + process.env.PATH
-  const local = await startServer(path.join(app.getAppPath(), 'app', 'dist'))
+  const libraryRoot = process.env.SHENANIGANZ_DESKTOP_TEST === '1' && process.env.SHENANIGANZ_LIBRARY_TEST_ROOT
+    ? process.env.SHENANIGANZ_LIBRARY_TEST_ROOT : app.isPackaged
+      ? path.join(app.getPath('documents'), 'Sound Shenaniganz', 'library') : path.join(app.getAppPath(), 'library')
+  const local = await startServer(path.join(app.getAppPath(), 'app', 'dist'), libraryRoot)
   server = local.server
   origin = local.url
   session.defaultSession.setPermissionCheckHandler((_contents, permission, requestOrigin) => permission === 'fileSystem' && requestOrigin === origin)

@@ -55,7 +55,7 @@ test('folder and loose stems can share a song, with controls preserved across im
   await volume.focus()
   await volume.press('ArrowLeft')
   await page.getByRole('button', { name: 'Play', exact: true }).click()
-  await page.locator('input[multiple]').setInputFiles([wave('bass.wav', 8), wave('lead.wav', 8)])
+  await page.getByLabel('Add timeline stem files').setInputFiles([wave('bass.wav', 8), wave('lead.wav', 8)])
   await page.getByRole('dialog', { name: 'Name source song' }).getByLabel('Song name').fill('Song 2')
   await page.getByRole('dialog', { name: 'Name source song' }).getByRole('button', { name: 'Add stems' }).click()
   await expect(page.getByRole('img')).toHaveCount(4)
@@ -85,7 +85,7 @@ test('folder and loose stems can share a song, with controls preserved across im
 
 test('custom sounds ignore case and merging songs keeps new colors unique', async ({ page }) => {
   await page.goto('/')
-  const files = page.locator('input[multiple]')
+  const files = page.getByLabel('Add timeline stem files')
   for (let i = 1; i <= 8; i++) {
     await files.setInputFiles(wave(i === 1 ? 'Strings.wav' : 'strings.wav', 1))
     await page.getByRole('dialog', { name: 'Name source song' }).getByLabel('Song name').fill('Song ' + i)
