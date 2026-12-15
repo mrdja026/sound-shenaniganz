@@ -1,12 +1,12 @@
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pipeline } from 'node:stream/promises'
 import type { Connect } from 'vite'
+import { startProcessor } from './python'
 
 const jobs = new Map<string, string>()
 const isStem = (name: string) => /^[a-z]+\.wav$/.test(name)
@@ -22,20 +22,18 @@ async function cleanup(id: string) {
 
 function separate(source: string, output: string, update: (text: string) => void) {
   return new Promise<void>((done, fail) => {
-    const python = resolve('media/bench-env/Scripts/python.exe')
-    const child = spawn(python, ['-u', 'validate_gpu.py', source, output], {
-      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
-    })
+    const child = startProcessor('separation', 'validate_gpu.py', [source, output,
+      '--device', process.env.SHENANIGANZ_DEVICE || 'auto'])
     child.on('error', () => fail(new Error('Check the Python environment in media/bench-env.')))
     child.stdout.resume()
     let detail = ''
     createInterface({ input: child.stderr }).on('line', line => {
       const percent = line.match(/(\d+%)\|/)
-      if (line.startsWith('Downloading ')) update(line)
+      if (line.startsWith('Downloading ') || line.startsWith('Using device:') || line.includes('retrying on CPU.')) update(line)
       else if (percent) update('Separating song ' + percent[1])
       else if (line.trim()) detail = line
     })
-    child.on('close', code => code === 0 ? done() : fail(new Error(detail || 'Separation failed. Check the source file and CUDA.')))
+    child.on('close', code => code === 0 ? done() : fail(new Error(detail || 'Separation failed. Check the source file and local processing setup.')))
   })
 }
 
@@ -73,7 +71,7 @@ export const separation: Connect.NextHandleFunction = async (req, res) => {
     await pipeline(req, createWriteStream(source))
     res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
     const send = (event: object) => res.write(JSON.stringify(event) + '\n')
-    send({ status: 'Preparing GPU' })
+    send({ status: 'Preparing separation' })
     await separate(source, output, status => send({ status }))
     const files = (await readdir(output)).filter(isStem)
     if (!files.length) throw new Error('No stems were generated.')

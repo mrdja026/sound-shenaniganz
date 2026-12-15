@@ -1,4 +1,4 @@
-"""Measure one local HTDemucs six-stem run on CUDA."""
+"""Separate a song with HTDemucs on an available local device."""
 import argparse
 from fractions import Fraction
 import hashlib
@@ -40,8 +40,45 @@ def ensure_checkpoint(target: Path, url: str = MODEL_URL) -> None:
         partial.replace(target)
 
 
-def run(source: Path, output: Path) -> None:
-    gpu = torch.cuda.get_device_name()
+def select_device(mode: str) -> str:
+    cuda = torch.cuda.is_available()
+    mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+    if mode == "cpu":
+        return "cpu"
+    if cuda:
+        return "cuda"
+    if mps:
+        return "mps"
+    if mode == "gpu":
+        raise RuntimeError("No supported CUDA or Apple GPU is available.")
+    return "cpu"
+
+
+def infer(model, normalized, device: str, mode: str):
+    print(f"Using device: {device.upper()}", file=sys.stderr, flush=True)
+    try:
+        if device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        stems = apply_model(model, normalized[None], device=device, shifts=1,
+                            overlap=0.25, split=True, progress=True)[0]
+        if device == "cuda":
+            torch.cuda.synchronize()
+        elif device == "mps":
+            torch.mps.synchronize()
+        return stems, device
+    except (RuntimeError, NotImplementedError) as error:
+        if mode != "auto" or device == "cpu":
+            raise
+        print(f"{device.upper()} failed ({error}); retrying on CPU.", file=sys.stderr, flush=True)
+        model.to("cpu")
+        print("Using device: CPU", file=sys.stderr, flush=True)
+        stems = apply_model(model, normalized[None], device="cpu", shifts=1,
+                            overlap=0.25, split=True, progress=True)[0]
+        return stems, "cpu"
+
+
+def run(source: Path, output: Path, mode: str = "auto") -> None:
+    device = select_device(mode)
     ensure_checkpoint(CHECKPOINT)
     with CHECKPOINT.open("rb") as weights:
         if hashlib.file_digest(weights, "sha256").hexdigest() != SHA256:
@@ -51,7 +88,6 @@ def run(source: Path, output: Path) -> None:
             model = load_model(torch.load(weights, map_location="cpu", weights_only=True))
     model.eval()
     random.seed(0)
-    torch.cuda.reset_peak_memory_stats()
     start = perf_counter()
     track = load_track(source, model.audio_channels, model.samplerate)
     reference = track.mean(0)
@@ -60,12 +96,10 @@ def run(source: Path, output: Path) -> None:
         raise ValueError("No usable mono signal for Demucs normalization")
     output.mkdir(parents=True)
     normalized = (track - mean) / scale
-    stems = apply_model(model, normalized[None], device="cuda", shifts=1,
-                        overlap=0.25, split=True, progress=True)[0]
-    torch.cuda.synchronize()
+    stems, device = infer(model, normalized, device, mode)
     peaks = {}
     for name, stem in zip(model.sources, stems, strict=True):
-        samples = stem * scale + mean
+        samples = stem.cpu() * scale + mean
         peak = samples.abs().max().item()
         if not torch.isfinite(samples).all():
             print(f"Skipping nonfinite {name} output", file=sys.stderr)
@@ -76,12 +110,13 @@ def run(source: Path, output: Path) -> None:
         raise ValueError("No usable stems generated")
     report = {
         "model": "htdemucs_6s",
-        "gpu": gpu,
+        "device": device,
+        "gpu": torch.cuda.get_device_name() if device == "cuda" else None,
         "source": source.name,
         "duration_seconds": track.shape[-1] / model.samplerate,
         "seconds": perf_counter() - start,
-        "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
-        "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
+        "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20 if device == "cuda" else None,
+        "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20 if device == "cuda" else None,
         "sample_peaks": peaks,
         "missing": [name for name in model.sources if name not in peaks],
     }
@@ -94,5 +129,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path, help="New directory for this run")
+    parser.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
     args = parser.parse_args()
-    run(args.source, args.output)
+    run(args.source, args.output, args.device)

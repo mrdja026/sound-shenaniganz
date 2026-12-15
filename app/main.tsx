@@ -5,14 +5,26 @@ import '@fontsource-variable/space-grotesk'
 import '@fontsource/ibm-plex-mono/latin-500.css'
 import { Orbit, Ribbons } from './Orbit'
 import { Transport } from './transport'
-import { Mixer, newSong, soundOf, type Stem, type Song } from './Mixer'
+import { Mixer, newSong, soundOf, type KeyMatch, type Stem, type Song, type TempoMatch } from './Mixer'
 import { Separation } from './Separation'
 import { Meter } from './meter'
 import { renderMix } from './export'
+import { AnalysisPanel } from './AnalysisPanel'
+import {
+  effectiveBpm, effectiveKey, requestSongAnalysis, songFingerprint, songsFromStems,
+  type KeyInfo, type SongAnalysis,
+} from './analysis'
+import { expectedFrameCount, requestTransform } from './transform'
+import { alignOffsetForTempo } from './beats'
+import {
+  effectiveReferenceKey, semitoneLabel, stemAffectedByKeyScope,
+  type KeyMatchPlan,
+} from './matching'
 import './style.css'
 
 const digits = (n: number) => String(Math.floor(n)).padStart(2, '0')
 const clock = (s: number) => digits(s / 60) + ':' + digits(s % 60)
+let stemSerial = 0
 
 function App() {
   const input = useRef<HTMLInputElement>(null)
@@ -33,8 +45,13 @@ function App() {
   const [clipped, setClipped] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [activity, setActivity] = useState<string[]>([])
+  const [analysisTick, setAnalysisTick] = useState(0)
+  const stemsRef = useRef<Stem[]>([])
+  const analysisBusy = useRef(false)
+  const matchingSongs = useRef(new Set<string>())
+  const transformCache = useRef(new Map<string, AudioBuffer>())
   const duration = transport.current?.duration ?? 0
-  const songs = useMemo(() => [...new Set(stems.map(stem => stem.song))], [stems])
+  const songs = useMemo(() => songsFromStems(stems), [stems])
 
   function refresh() {
     setPosition(transport.current?.position ?? 0)
@@ -53,8 +70,9 @@ function App() {
   }, [playing])
 
   function update(next: Stem[]) {
+    const current = stemsRef.current
     const old = transport.current
-    const changed = stems.length !== next.length || stems.some((stem, i) =>
+    const changed = current.length !== next.length || current.some((stem, i) =>
       stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset)
     if (changed && audio.current) {
       playbackRequest.current++
@@ -67,7 +85,441 @@ function App() {
       if (playing && position < transport.current.duration) transport.current.play()
       refresh()
     } else old?.setMix(next)
+    const present = new Set(next.map(stem => stem.id))
+    for (const key of [...transformCache.current.keys()]) {
+      const stemId = key.slice(0, key.indexOf(':'))
+      if (!present.has(stemId)) transformCache.current.delete(key)
+    }
+    stemsRef.current = next
     setStems(next)
+  }
+
+  function releaseCache(stemsToRelease: Stem[]) {
+    const ids = new Set(stemsToRelease.map(stem => stem.id))
+    for (const key of [...transformCache.current.keys()]) {
+      if (ids.has(key.slice(0, key.indexOf(':')))) transformCache.current.delete(key)
+    }
+  }
+
+  function tempoSignature(match?: TempoMatch) {
+    return match ? [match.status, match.targetBpm, match.sourceBpm, match.ratio,
+      match.fingerprint, match.referenceId, match.referenceFingerprint].join(':') : ''
+  }
+
+  function keySignature(match?: KeyMatch) {
+    return match ? [match.status, match.scope, match.semitones, match.targetKey.label,
+      match.sourceKeyLabel, match.referenceId, match.targetSongId,
+      match.fingerprint, match.targetFingerprint, match.referenceFingerprint].join(':') : ''
+  }
+
+  function songPlans(song: Song, songStems: Stem[]) {
+    const tempo = song.tempoMatch?.status === 'applied' ? song.tempoMatch : undefined
+    const keyMatch = song.keyMatch?.status === 'applied' ? song.keyMatch : undefined
+    const commonFrames = Math.max(...songStems.map(stem => stem.originalBuffer.length))
+    const targetFrames = tempo ? expectedFrameCount(commonFrames, tempo.ratio) : undefined
+    return songStems.map(stem => {
+      const ratio = tempo?.ratio ?? 1
+      const semitones = keyMatch && stemAffectedByKeyScope(stem, keyMatch.scope)
+        ? keyMatch.semitones : 0
+      const frameMismatch = !!tempo && stem.originalBuffer.length !== commonFrames
+      const affected = ratio !== 1 || semitones !== 0 || frameMismatch
+      const cacheKey = [stem.id, ratio.toFixed(8), String(semitones),
+        targetFrames ?? 'auto'].join(':')
+      return { stem, ratio, semitones, targetFrames, affected, cacheKey }
+    })
+  }
+
+  async function processSong(context: AudioContext, song: Song, songStems: Stem[]) {
+    const plans = songPlans(song, songStems)
+    const processed = await Promise.all(plans.map(async plan => {
+      if (!plan.affected) return { plan, buffer: plan.stem.originalBuffer }
+      const cached = transformCache.current.get(plan.cacheKey)
+      const buffer = cached ?? await requestTransform(context, plan.stem.originalBuffer,
+        plan.ratio, plan.semitones, plan.targetFrames)
+      return { plan, buffer }
+    }))
+    const buffers = new Map<string, AudioBuffer>()
+    const entries = new Map<string, AudioBuffer>()
+    for (const item of processed) {
+      buffers.set(item.plan.stem.id, item.buffer)
+      if (item.plan.affected) entries.set(item.plan.cacheKey, item.buffer)
+    }
+    return { buffers, entries }
+  }
+
+  function commitSong(songId: string, patch: Partial<Song>,
+    buffers: Map<string, AudioBuffer>, entries: Map<string, AudioBuffer>) {
+    const latest = stemsRef.current
+    const latestSong = songsFromStems(latest).find(song => song.id === songId)
+    if (!latestSong) return
+    releaseCache(latest.filter(stem => stem.song.id === songId))
+    for (const [key, buffer] of entries) transformCache.current.set(key, buffer)
+    const updated = { ...latestSong, ...patch }
+    if ('tempoMatch' in patch && patch.tempoMatch === undefined) delete updated.tempoMatch
+    if ('keyMatch' in patch && patch.keyMatch === undefined) delete updated.keyMatch
+    update(latest.map(stem => stem.song.id === songId
+      ? { ...stem, buffer: buffers.get(stem.id) ?? stem.originalBuffer, song: updated }
+      : stem))
+  }
+
+  async function recomputeAfterRevert(songId: string, patch: Partial<Song>) {
+    if (matchingSongs.current.has(songId)) return
+    const current = stemsRef.current
+    const owner = songsFromStems(current).find(song => song.id === songId)
+    if (!owner) return
+    const songStems = current.filter(stem => stem.song.id === songId)
+    const nextSong = { ...owner, ...patch }
+    const applied = nextSong.tempoMatch?.status === 'applied' ||
+      nextSong.keyMatch?.status === 'applied'
+    if (!applied) {
+      releaseCache(songStems)
+      const cleared = { ...nextSong }
+      if ('tempoMatch' in patch && patch.tempoMatch === undefined) delete cleared.tempoMatch
+      if ('keyMatch' in patch && patch.keyMatch === undefined) delete cleared.keyMatch
+      update(current.map(stem => stem.song.id === songId
+        ? { ...stem, buffer: stem.originalBuffer, song: cleared }
+        : stem))
+      return
+    }
+    const context = audio.current
+    if (!context) return
+    matchingSongs.current.add(songId)
+    playbackRequest.current++
+    transport.current?.pause()
+    refresh()
+    try {
+      const result = await processSong(context, nextSong, songStems)
+      const afterSong = songsFromStems(stemsRef.current).find(song => song.id === songId)
+      if (!afterSong || tempoSignature(afterSong.tempoMatch) !== tempoSignature(owner.tempoMatch) ||
+          keySignature(afterSong.keyMatch) !== keySignature(owner.keyMatch)) return
+      commitSong(songId, patch, result.buffers, result.entries)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setActivity(log => ['Match update failed for ' + owner.name + ': ' + message, ...log])
+    } finally {
+      matchingSongs.current.delete(songId)
+    }
+  }
+
+  useEffect(() => {
+    if (analysisBusy.current) return
+    const current = stemsRef.current
+    if (!current.length) return
+    const songMap = new Map<string, Song>()
+    for (const stem of current) {
+      if (!songMap.has(stem.song.id)) songMap.set(stem.song.id, stem.song)
+    }
+    for (const song of songMap.values()) {
+      const fingerprint = songFingerprint(current, song)
+      if (song.analysis?.fingerprint === fingerprint) continue
+      analysisBusy.current = true
+      const songStems = current.filter(stem => stem.song.id === song.id)
+      const analyzing = { ...song, analysis: { status: 'analyzing', fingerprint } as SongAnalysis }
+      update(current.map(stem => stem.song.id === song.id ? { ...stem, song: analyzing } : stem))
+      void requestSongAnalysis(songStems).then(result => {
+        const latest = stemsRef.current
+        const latestSong = latest.find(stem => stem.song.id === song.id)?.song
+        if (!latestSong || songFingerprint(latest, latestSong) !== fingerprint) return
+        const analysis: SongAnalysis = { status: 'ready', fingerprint, result }
+        const updated = { ...latestSong, analysis }
+        update(latest.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem))
+      }).catch(error => {
+        const latest = stemsRef.current
+        const latestSong = latest.find(stem => stem.song.id === song.id)?.song
+        if (!latestSong || songFingerprint(latest, latestSong) !== fingerprint) return
+        const message = error instanceof Error ? error.message : String(error)
+        const analysis: SongAnalysis = { status: 'failed', fingerprint, error: message }
+        const updated = { ...latestSong, analysis }
+        setActivity(log => ['Analysis failed for ' + latestSong.name + ': ' + message, ...log])
+        update(latest.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem))
+      }).finally(() => {
+        analysisBusy.current = false
+        setAnalysisTick(value => value + 1)
+      })
+      return
+    }
+  }, [stems, analysisTick])
+
+  function changeAnalysis(songId: string, change: (analysis: SongAnalysis) => SongAnalysis) {
+    const current = stemsRef.current
+    const song = current.find(stem => stem.song.id === songId)?.song
+    if (!song?.analysis) return
+    const updated = { ...song, analysis: change(song.analysis) }
+    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
+  }
+
+  function setManualBpm(songId: string, value: number | undefined) {
+    changeAnalysis(songId, analysis => {
+      const next = { ...analysis }
+      if (value === undefined) delete next.manualBpm
+      else next.manualBpm = value
+      return next
+    })
+  }
+
+  function setManualKey(songId: string, value: KeyInfo | undefined) {
+    changeAnalysis(songId, analysis => {
+      const next = { ...analysis }
+      if (value === undefined) delete next.manualKey
+      else next.manualKey = value
+      return next
+    })
+  }
+
+  function retryAnalysis(songId: string) {
+    const current = stemsRef.current
+    const song = current.find(stem => stem.song.id === songId)?.song
+    if (!song) return
+    const updated = { ...song, analysis: undefined }
+    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
+  }
+
+  useEffect(() => {
+    const current = stemsRef.current
+    const songsList = songsFromStems(current)
+    if (!songsList.length) return
+    const reference = songsList[0]
+    const referenceBpm = effectiveBpm(reference.analysis)
+    function tempoValid(song: Song) {
+      const match = song.tempoMatch
+      if (!match || match.status !== 'applied') return true
+      return song.id !== reference.id &&
+        match.referenceId === reference.id &&
+        match.referenceFingerprint === songFingerprint(current, reference) &&
+        referenceBpm !== null &&
+        match.targetBpm === referenceBpm &&
+        match.sourceBpm === effectiveBpm(song.analysis) &&
+        match.fingerprint === songFingerprint(current, song)
+    }
+    function keyValid(song: Song) {
+      const match = song.keyMatch
+      if (!match || match.status !== 'applied') return true
+      const ownerKey = effectiveKey(song.analysis)
+      if (!ownerKey || ownerKey.label !== match.sourceKeyLabel ||
+          match.referenceId !== reference.id ||
+          match.referenceFingerprint !== songFingerprint(current, reference) ||
+          match.fingerprint !== songFingerprint(current, song)) return false
+      if (song.id !== reference.id) {
+        const referenceKey = effectiveReferenceKey(reference)
+        return match.targetSongId === reference.id && referenceKey !== null &&
+          referenceKey.label === match.targetKey.label
+      }
+      const target = songsList.find(item => item.id === match.targetSongId)
+      if (!target || target.id === reference.id) return false
+      const targetKey = effectiveKey(target.analysis)
+      return targetKey !== null && targetKey.label === match.targetKey.label &&
+        match.targetFingerprint === songFingerprint(current, target) &&
+        target.keyMatch?.status !== 'applied'
+    }
+    const restored = new Set<string>()
+    const updatedSongs = new Map<string, Song>()
+    for (const song of songsList) {
+      const tempoApplied = song.tempoMatch?.status === 'applied'
+      const keyApplied = song.keyMatch?.status === 'applied'
+      if (!tempoApplied && !keyApplied) continue
+      if (tempoValid(song) && keyValid(song)) continue
+      const isReference = song.id === reference.id
+      const nextSong = { ...song }
+      if (tempoApplied) {
+        const previousOffset = song.tempoMatch!.previousOffset
+        const appliedOffset = song.tempoMatch!.appliedOffset
+        if (previousOffset !== undefined &&
+            (appliedOffset === undefined || song.offset === appliedOffset)) {
+          nextSong.offset = previousOffset
+        }
+        nextSong.tempoMatch = isReference
+          ? undefined : { ...song.tempoMatch!, status: 'stale' }
+      }
+      if (keyApplied) {
+        nextSong.keyMatch = isReference
+          ? undefined : { ...song.keyMatch!, status: 'stale' }
+      }
+      if ('tempoMatch' in nextSong && nextSong.tempoMatch === undefined) delete nextSong.tempoMatch
+      if ('keyMatch' in nextSong && nextSong.keyMatch === undefined) delete nextSong.keyMatch
+      const songStems = current.filter(stem => stem.song.id === song.id)
+      for (const stem of songStems) restored.add(stem.id)
+      releaseCache(songStems)
+      updatedSongs.set(song.id, nextSong)
+    }
+    if (!updatedSongs.size) return
+    update(current.map(stem => {
+      const nextSong = updatedSongs.get(stem.song.id)
+      if (!nextSong) return stem
+      return {
+        ...stem,
+        buffer: restored.has(stem.id) ? stem.originalBuffer : stem.buffer,
+        song: nextSong,
+      }
+    }))
+  }, [stems])
+
+  async function matchTempo(songId: string) {
+    const current = stemsRef.current
+    const songsList = songsFromStems(current)
+    const reference = songsList[0]
+    const song = songsList.find(item => item.id === songId)
+    const context = audio.current
+    if (!song || !reference || song.id === reference.id || !context ||
+        song.tempoMatch?.status === 'processing' || matchingSongs.current.has(songId)) return
+    const referenceBpm = effectiveBpm(reference.analysis)
+    const sourceBpm = effectiveBpm(song.analysis)
+    if (referenceBpm === null || sourceBpm === null || sourceBpm <= 0) return
+    const ratio = referenceBpm / sourceBpm
+    const fingerprint = songFingerprint(current, song)
+    const referenceFingerprint = songFingerprint(current, reference)
+    const songStems = current.filter(stem => stem.song.id === song.id)
+    if (!songStems.length) return
+    const alignedOffset = alignOffsetForTempo(song, reference, ratio) ?? song.offset
+    const processing: TempoMatch = {
+      status: 'processing', targetBpm: referenceBpm, sourceBpm, ratio, fingerprint,
+      referenceId: reference.id, referenceFingerprint, previousOffset: song.offset,
+    }
+    matchingSongs.current.add(songId)
+    playbackRequest.current++
+    transport.current?.pause()
+    refresh()
+    update(current.map(stem => stem.song.id === songId
+      ? { ...stem, song: { ...song, tempoMatch: processing } }
+      : stem))
+    try {
+      const applied: TempoMatch = { ...processing, status: 'applied', appliedOffset: alignedOffset }
+      const result = await processSong(context, { ...song, tempoMatch: applied }, songStems)
+      const latest = stemsRef.current
+      const latestSongs = songsFromStems(latest)
+      const latestReference = latestSongs[0]
+      const latestSong = latestSongs.find(item => item.id === songId)
+      if (!latestSong || !latestReference) return
+      const latestReferenceBpm = effectiveBpm(latestReference.analysis)
+      const changed = latestReference.id !== reference.id ||
+        songFingerprint(latest, latestReference) !== referenceFingerprint ||
+        latestReferenceBpm !== referenceBpm ||
+        latestSong.id === latestReference.id ||
+        effectiveBpm(latestSong.analysis) !== sourceBpm ||
+        songFingerprint(latest, latestSong) !== fingerprint ||
+        keySignature(latestSong.keyMatch) !== keySignature(song.keyMatch)
+      if (changed) {
+        const stale: TempoMatch = { ...processing, status: 'stale' }
+        update(latest.map(stem => stem.song.id === songId
+          ? { ...stem, song: { ...latestSong, tempoMatch: stale } }
+          : stem))
+        return
+      }
+      commitSong(songId, { tempoMatch: applied, offset: alignedOffset },
+        result.buffers, result.entries)
+    } catch (error) {
+      const latest = stemsRef.current
+      const latestSong = songsFromStems(latest).find(item => item.id === songId)
+      if (!latestSong) return
+      const message = error instanceof Error ? error.message : String(error)
+      const failed: TempoMatch = { ...processing, status: 'failed', error: message }
+      setActivity(log => ['Tempo match failed for ' + latestSong.name + ': ' + message, ...log])
+      update(latest.map(stem => stem.song.id === songId
+        ? { ...stem, song: { ...latestSong, tempoMatch: failed } }
+        : stem))
+    } finally {
+      matchingSongs.current.delete(songId)
+    }
+  }
+
+  async function revertTempoMatch(songId: string) {
+    const current = stemsRef.current
+    const song = songsFromStems(current).find(item => item.id === songId)
+    if (!song?.tempoMatch) return
+    const match = song.tempoMatch
+    const offset = match.previousOffset !== undefined &&
+      (match.appliedOffset === undefined || song.offset === match.appliedOffset)
+      ? match.previousOffset : song.offset
+    await recomputeAfterRevert(songId, { tempoMatch: undefined, offset })
+  }
+
+  async function applyKeyMatch(plan: KeyMatchPlan) {
+    const current = stemsRef.current
+    const songsList = songsFromStems(current)
+    const reference = songsList[0]
+    const owner = songsList.find(song => song.id === plan.ownerSongId)
+    const targetSong = songsList.find(song => song.id === plan.targetSongId)
+    const context = audio.current
+    if (!reference || !owner || !targetSong || !context ||
+        owner.id === targetSong.id || matchingSongs.current.has(owner.id) ||
+        owner.keyMatch?.status === 'processing') return
+    const ownerKey = effectiveKey(owner.analysis)
+    const ownerStems = current.filter(stem => stem.song.id === owner.id)
+    const affected = ownerStems.filter(stem => stemAffectedByKeyScope(stem, plan.scope))
+    if (!ownerKey || !ownerStems.length || !affected.length ||
+        !Number.isInteger(plan.semitones) || plan.semitones === 0 ||
+        Math.abs(plan.semitones) > 12) return
+    const fingerprint = songFingerprint(current, owner)
+    const targetFingerprint = songFingerprint(current, targetSong)
+    const referenceFingerprint = songFingerprint(current, reference)
+    const referenced = owner.id === reference.id
+    const processing: KeyMatch = {
+      status: 'processing', scope: plan.scope, semitones: plan.semitones,
+      targetKey: plan.targetKey, sourceKeyLabel: ownerKey.label,
+      referenceId: reference.id, targetSongId: targetSong.id,
+      fingerprint, targetFingerprint, referenceFingerprint,
+    }
+    matchingSongs.current.add(owner.id)
+    playbackRequest.current++
+    transport.current?.pause()
+    refresh()
+    update(current.map(stem => stem.song.id === owner.id
+      ? { ...stem, song: { ...owner, keyMatch: processing } }
+      : stem))
+    try {
+      const applied: KeyMatch = { ...processing, status: 'applied' }
+      const result = await processSong(context, { ...owner, keyMatch: applied }, ownerStems)
+      const latest = stemsRef.current
+      const latestSongs = songsFromStems(latest)
+      const latestReference = latestSongs[0]
+      const latestOwner = latestSongs.find(song => song.id === owner.id)
+      const latestTarget = latestSongs.find(song => song.id === targetSong.id)
+      if (!latestOwner || !latestReference || !latestTarget) return
+      const latestOwnerKey = effectiveKey(latestOwner.analysis)
+      let changed = !latestOwnerKey || latestOwnerKey.label !== ownerKey.label ||
+        songFingerprint(latest, latestOwner) !== fingerprint ||
+        latestReference.id !== reference.id ||
+        songFingerprint(latest, latestReference) !== referenceFingerprint ||
+        tempoSignature(latestOwner.tempoMatch) !== tempoSignature(owner.tempoMatch)
+      if (!referenced) {
+        const latestReferenceKey = effectiveReferenceKey(latestReference)
+        changed = changed || latestOwner.id === latestReference.id ||
+          latestTarget.id !== latestReference.id ||
+          latestReferenceKey === null ||
+          latestReferenceKey.label !== plan.targetKey.label
+      } else {
+        const latestTargetKey = effectiveKey(latestTarget.analysis)
+        changed = changed || latestOwner.id !== latestReference.id ||
+          latestTarget.id === latestOwner.id ||
+          latestTargetKey === null ||
+          latestTargetKey.label !== plan.targetKey.label ||
+          songFingerprint(latest, latestTarget) !== targetFingerprint ||
+          latestTarget.keyMatch?.status === 'applied'
+      }
+      if (changed) {
+        const stale: KeyMatch = { ...processing, status: 'stale' }
+        update(latest.map(stem => stem.song.id === owner.id
+          ? { ...stem, song: { ...latestOwner, keyMatch: stale } }
+          : stem))
+        return
+      }
+      commitSong(owner.id, { keyMatch: applied }, result.buffers, result.entries)
+    } catch (error) {
+      const latest = stemsRef.current
+      const latestOwner = songsFromStems(latest).find(song => song.id === owner.id)
+      if (!latestOwner) return
+      const message = error instanceof Error ? error.message : String(error)
+      const failed: KeyMatch = { ...processing, status: 'failed', error: message }
+      setActivity(log => ['Key match failed for ' + latestOwner.name + ': ' + message, ...log])
+      update(latest.map(stem => stem.song.id === owner.id
+        ? { ...stem, song: { ...latestOwner, keyMatch: failed } }
+        : stem))
+    } finally {
+      matchingSongs.current.delete(owner.id)
+    }
+  }
+
+  async function revertKeyMatch(songId: string) {
+    await recomputeAfterRevert(songId, { keyMatch: undefined })
   }
 
   async function add(files: File[], sourceName?: string) {
@@ -76,7 +528,7 @@ function App() {
     playbackRequest.current++
     transport.current?.pause()
     refresh()
-    const next = [...stems]
+    const added: Stem[] = []
     const available = [...songs]
     const imported = new Map<string, Song>()
     const invalid = []
@@ -100,15 +552,21 @@ function App() {
             available.push(song)
             imported.set(key, song)
           }
-          next.push({ name: file.name, buffer, song, sound: soundOf(file.name, next), volume: 1, muted: false, solo: false })
+          added.push({
+            id: 'stem-' + (++stemSerial), name: file.name, buffer, originalBuffer: buffer, song,
+            sound: soundOf(file.name, [...stemsRef.current, ...added]),
+            volume: 1, muted: false, solo: false,
+          })
         } catch {
           invalid.push(file.name)
         }
       }
       if (invalid.length) setError('Could not open as WAV: ' + invalid.join(', '))
-      if (next.length > stems.length) {
+      if (added.length) {
+        const next = [...stemsRef.current, ...added]
         transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current.input)
         transport.current.setMix(next)
+        stemsRef.current = next
         setStems(next)
         refresh()
       }
@@ -245,12 +703,12 @@ function App() {
         {exporting ? 'Exporting…' : 'Export WAV'}
       </button>
       <div className="legend" aria-label="Source songs">
-        {songs.map(song => <span key={song.name} title={song.name} style={{ color: song.color }}>{song.name}</span>)}
+        {songs.map(song => <span key={song.id} title={song.name} style={{ color: song.color }}>{song.name}</span>)}
       </div>
       <div className="count"><Layers3 size={16} /><small>{stems.length} {stems.length === 1 ? 'stem' : 'stems'}</small></div>
       {duration > 0 && <div className="progress" aria-hidden="true" style={{ transform: 'scaleX(' + position / duration + ')' }} />}
     </section>
-    {activity.length > 0 && <details open className="activity"><summary>Export activity</summary>
+    {activity.length > 0 && <details open className="activity"><summary>Activity</summary>
       <ul>{activity.map((message, index) => <li key={index}>{message}</li>)}</ul>
     </details>}
     {error && <p role="alert">{error}</p>}
@@ -260,9 +718,14 @@ function App() {
       <Orbit id="record" />
       <strong>Drop WAV stems here</strong>
       <span>or click to select files from your computer</span>
-    </button> :
-    <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
-      clock={clock} loading={!!loading || separating} />}
+    </button> : <>
+      <AnalysisPanel songs={songs} stems={stems} onManualBpm={setManualBpm}
+        onManualKey={setManualKey} onRetry={retryAnalysis}
+        onMatchTempo={matchTempo} onRevertTempo={revertTempoMatch}
+        onApplyKeyMatch={applyKeyMatch} onRevertKeyMatch={revertKeyMatch} />
+      <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
+        clock={clock} loading={!!loading || separating} />
+    </>}
   </main>
 }
 
