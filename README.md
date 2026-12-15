@@ -58,6 +58,8 @@ The first run downloads model weights and can take longer. Keep the app open whi
 
 The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library remains available after restart while the timeline starts empty. Edit a song's title and artist from its library entry.
 
+Use **Import stem files** or **Import song folder** in the library to copy existing WAVs into a new library song. Choose the source song name and identify any unfamiliar stem names before importing. WAVs placed directly in a library song folder are discovered on launch; expand the song to assign a type to any unfamiliar files. Importing does not change the original files or the timeline.
+
 ## Run tests and build
 
 ```powershell

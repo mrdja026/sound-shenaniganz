@@ -25,7 +25,7 @@ const keyReply = (label = 'C major', tonic = 'C', mode = 'major', camelot = '8B'
 
 async function addStems(page: import('@playwright/test').Page, files: ReturnType<typeof wave>[],
   song = 'Song 1') {
-  await page.locator('input[multiple]').setInputFiles(files)
+  await page.getByLabel('Add timeline stem files').setInputFiles(files)
   const dialog = page.getByRole('dialog', { name: 'Name source song' })
   await dialog.getByLabel('Song name').fill(song)
   await dialog.getByRole('button', { name: 'Add stems' }).click()

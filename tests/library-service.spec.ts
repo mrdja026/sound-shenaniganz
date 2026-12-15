@@ -48,6 +48,70 @@ test('discovers library files and preserves their identity across service restar
   }
 })
 
+test('unrecognized WAV files can be assigned a stem type and survive restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sound-library-identify-'))
+  await mkdir(join(root, 'Unknown song'))
+  await writeFile(join(root, 'Unknown song', 'lead.wav'), wave('lead.wav', 1).buffer)
+  const handler = createLibrary(root)
+  const server = createServer((req, res) => handler(req, res, () => res.writeHead(404).end()))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('No test port')
+  const base = `http://127.0.0.1:${address.port}`
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }
+  try {
+    const song = (await (await fetch(base, { headers })).json()).songs[0]
+    expect(song.unidentified.map((item: { name: string }) => item.name)).toEqual(['lead.wav'])
+    expect((await fetch(base + '/identify/' + song.unidentified[0].id, {
+      method: 'POST', headers, body: JSON.stringify({ kind: 'Vocals' }),
+    })).status).toBe(204)
+    const updated = (await (await fetch(base, { headers })).json()).songs[0]
+    expect(updated.stems[0]).toMatchObject({ name: 'lead.wav', kind: 'Vocals' })
+    expect(updated.unidentified).toEqual([])
+    expect(await readFile(join(root, 'Unknown song', 'lead.wav'))).toEqual(wave('lead.wav', 1).buffer)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('imports selected stems by copying them and warns when the same audio is imported again', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sound-library-import-'))
+  const handler = createLibrary(root)
+  const server = createServer((req, res) => handler(req, res, () => res.writeHead(404).end()))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('No test port')
+  const base = `http://127.0.0.1:${address.port}`
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }
+  const audio = wave('lead.wav', 1).buffer
+  async function prepare() {
+    const session = await (await fetch(base + '/imports', { method: 'POST', headers, body: JSON.stringify({ name: 'Imported song' }) })).json()
+    const upload = await fetch(base + '/imports/' + session.id + '/files', { method: 'POST',
+      headers: { 'X-Stem-Request': '1', 'X-Stem-Name': 'lead.wav', 'X-Stem-Kind': 'Vocals' }, body: audio })
+    expect(upload.status).toBe(200)
+    return session.id as string
+  }
+  try {
+    const id = await prepare()
+    const first = await fetch(base + '/imports/' + id + '/finish', { method: 'POST', headers })
+    expect(first.status).toBe(200)
+    const songs = (await (await fetch(base, { headers })).json()).songs
+    expect(songs[0].stems).toHaveLength(1)
+    expect(songs[0].stems[0].kind).toBe('Vocals')
+    expect(await readFile(join(root, 'Imported song', 'vocals.wav'))).toEqual(audio)
+    const second = await prepare()
+    const matches = await (await fetch(base + '/imports/' + second + '/duplicates', { headers })).json()
+    expect(matches.matches[0].identical).toBe(true)
+    expect((await fetch(base + '/imports/' + second + '/finish', { method: 'POST', headers })).status).toBe(200)
+    expect((await (await fetch(base, { headers })).json()).songs).toHaveLength(2)
+    expect(await readFile(join(root, 'Imported song (2)', 'vocals.wav'))).toEqual(audio)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('processor failure retains usable partial stems for saving', async () => {
   const handler = createSeparation(async (_source, output) => {
     await mkdir(output, { recursive: true })

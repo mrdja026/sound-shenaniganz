@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
+import { LibraryImport } from './LibraryImport'
 
-export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, stems: { id: string, name: string }[] }
+export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, stems: { id: string, name: string, kind?: string }[], unidentified?: { id: string, name: string }[] }
 
 export function Library({ add, busy, revision }: {
   add: (song: LibrarySong, stems: LibrarySong['stems']) => Promise<void>, busy: boolean, revision: number
@@ -12,16 +13,19 @@ export function Library({ add, busy, revision }: {
   const [editing, setEditing] = useState<string>()
   const [title, setTitle] = useState('')
   const [artist, setArtist] = useState('')
+  const [assignments, setAssignments] = useState<Record<string, string>>({})
+  const [refresh, setRefresh] = useState(0)
   useEffect(() => {
     fetch('/api/library', { headers: { 'X-Stem-Request': '1' } }).then(async response => {
       if (!response.ok) throw new Error(await response.text())
       return response.json() as Promise<{ songs: LibrarySong[] }>
     }).then(data => setSongs(data.songs)).catch(e => setError(e instanceof Error ? e.message : String(e)))
-  }, [revision])
+  }, [revision, refresh])
   return <section className="library" aria-label="Library">
     <div className="library-heading"><h2>Library</h2>
       <input aria-label="Search library" placeholder="Search songs" value={query} onChange={e => setQuery(e.target.value)} />
     </div>
+    <LibraryImport busy={busy} onSaved={() => setRefresh(value => value + 1)} />
     {error && <p role="alert">Library unavailable: {error}</p>}
     {!error && !songs.length && <p>No songs in your library yet.</p>}
     {songs.filter(song => (song.name + ' ' + (song.artist ?? '')).toLowerCase().includes(query.toLowerCase())).map(song =>
@@ -41,6 +45,21 @@ export function Library({ add, busy, revision }: {
           <input type="checkbox" aria-label={'Select ' + stem.name} checked={!!selected[stem.id]}
             onChange={e => setSelected(previous => ({ ...previous, [stem.id]: e.target.checked }))} /> {stem.name}
         </label>)}</div>
+        {(song.unidentified ?? []).map(stem => <div key={stem.id}>
+          <span>Needs identification: {stem.name} </span>
+          <select aria-label={'Stem type for ' + stem.name} value={assignments[stem.id] ?? ''}
+            onChange={event => setAssignments(current => ({ ...current, [stem.id]: event.target.value }))}>
+            <option value="">Choose type</option>
+            {['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other'].map(kind => <option key={kind}>{kind}</option>)}
+          </select>
+          <button disabled={!assignments[stem.id]} onClick={() => {
+            void fetch('/api/library/identify/' + stem.id, { method: 'POST', headers: { 'X-Stem-Request': '1', 'Content-Type': 'application/json' },
+              body: JSON.stringify({ kind: assignments[stem.id] }) }).then(response => {
+              if (!response.ok) throw new Error('Could not identify ' + stem.name)
+              setRefresh(value => value + 1)
+            }).catch(e => setError(e instanceof Error ? e.message : String(e)))
+          }}>Save type</button>
+        </div>)}
         <div className="library-actions">
           <button disabled={busy || !song.stems.some(stem => selected[stem.id])}
             aria-label={'Add selected stems from ' + song.name}

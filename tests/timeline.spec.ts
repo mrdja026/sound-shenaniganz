@@ -36,13 +36,13 @@ test('both channels land on the same frames across a pause, resume and live seek
 
 test('select labeled WAVs and control the shared playhead past the shorter stem', async ({ page }) => {
   await page.goto('/')
-  const input = page.locator('input[type=file][multiple]')
+  const input = page.getByLabel('Add timeline stem files')
   await expect(input).toHaveCount(1, { timeout: 2000 })
   await input.setInputFiles([wave('guitar.wav', 8), wave('bass.wav', 2)])
   await page.getByRole('dialog', { name: 'Name source song' }).getByLabel('Song name').fill('Song 1')
   await page.getByRole('dialog', { name: 'Name source song' }).getByRole('button', { name: 'Add stems' }).click()
   for (const name of ['guitar.wav', 'bass.wav']) {
-    await expect(page.getByText(name, { exact: true })).toBeVisible()
+    await expect(page.getByTitle(name, { exact: true })).toBeVisible()
     const canvas = page.getByRole('img', { name: name + ' waveform' })
     await expect(canvas).toBeVisible()
     await expect.poll(() => canvas.evaluate((el: HTMLCanvasElement) =>
@@ -69,7 +69,7 @@ test('select labeled WAVs and control the shared playhead past the shorter stem'
 
 test('finishes at the longest stem and resets when new material is added', async ({ page }) => {
   await page.goto('/')
-  const input = page.locator('input[type=file][multiple]')
+  const input = page.getByLabel('Add timeline stem files')
   await input.setInputFiles([wave('short.wav', 1), wave('second.wav', 2)])
   await page.getByRole('dialog', { name: 'Name source song' }).getByLabel('Song name').fill('Song 1')
   await page.getByRole('dialog', { name: 'Name source song' }).getByRole('button', { name: 'Add stems' }).click()
@@ -104,7 +104,7 @@ test('adding a stem cancels playback waiting for the audio device', async ({ pag
     }
   })
   await page.goto('/')
-  const input = page.locator('input[type=file][multiple]')
+  const input = page.getByLabel('Add timeline stem files')
   await input.setInputFiles(wave('one.wav', 5))
   await page.getByRole('dialog', { name: 'Name source song' }).getByLabel('Song name').fill('Song 1')
   await page.getByRole('dialog', { name: 'Name source song' }).getByRole('button', { name: 'Add stems' }).click()

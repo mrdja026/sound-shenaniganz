@@ -525,7 +525,7 @@ function App() {
     await recomputeAfterRevert(songId, { keyMatch: undefined })
   }
 
-  async function add(files: File[], sourceName?: string, library?: { songId: string, stemIds: string[] }) {
+  async function add(files: File[], sourceName?: string, library?: { songId: string, stemIds: string[], kinds: (string | undefined)[] }) {
     if (!files.length || loading) return
     setError('')
     playbackRequest.current++
@@ -558,7 +558,7 @@ function App() {
           added.push({
             id: 'stem-' + (++stemSerial), name: file.name, buffer, originalBuffer: buffer, song,
             librarySongId: library?.songId, libraryStemId: library?.stemIds[fileIndex],
-            sound: soundOf(file.name, [...stemsRef.current, ...added]),
+            sound: library?.kinds[fileIndex] ?? soundOf(file.name, [...stemsRef.current, ...added]),
             volume: 1, muted: false, solo: false,
           })
         } catch {
@@ -593,7 +593,7 @@ function App() {
         if (!response.ok) throw new Error('Could not open ' + stem.name)
         return new File([await response.blob()], stem.name, { type: 'audio/wav' })
       }))
-      await add(files, song.name, { songId: song.id, stemIds: missing.map(stem => stem.id) })
+      await add(files, song.name, { songId: song.id, stemIds: missing.map(stem => stem.id), kinds: missing.map(stem => stem.kind) })
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error))
     } finally {
@@ -664,7 +664,7 @@ function App() {
     e.preventDefault()
     if (!separating) importIndividual(Array.from(e.dataTransfer.files))
   }}>
-    <input hidden type="file" accept=".wav" multiple ref={input} onChange={e => {
+    <input hidden type="file" accept=".wav" multiple aria-label="Add timeline stem files" ref={input} onChange={e => {
       importIndividual(Array.from(e.target.files ?? []))
       e.target.value = ''
     }} />
