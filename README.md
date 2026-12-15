@@ -109,6 +109,8 @@ The timeline groups matching sounds together. Each source song has a consistent 
 
 Click or drag anywhere on the waveforms to seek. Shorter stems fall silent when they end. Adding WAVs keeps existing levels, mutes and solos and pauses playback at zero.
 
+Each stem starts as a full-length passage. Use its edge handles to trim it and the middle handle to move it; the Edit control also allows exact source and timeline times, splitting, duplication and deletion. Passages from the same stem cannot overlap. Edits never change the source WAV. A short fade at each passage edge reduces clicks, and playback and export use the same passage positions and fades. Revert active tempo and key matches before editing; matching remains unavailable while edited passages are present.
+
 ## Align songs
 
 Drag a song's alignment handle left or right to move all of its stems together. Click its name above the timeline to enter an offset in seconds or remove it from the mix. Offsets cannot be negative, and the song keeps its original speed. Removing a song leaves its files on disk.

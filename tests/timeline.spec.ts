@@ -1,6 +1,101 @@
 import { wave } from './wave'
 import { expect, test } from '@playwright/test'
 
+test('trim, split, duplicate and delete passages without overlapping', async ({ page }) => {
+  await page.goto('/')
+  await page.getByLabel('Add timeline stem files').setInputFiles(wave('vocals.wav', 8))
+  const naming = page.getByRole('dialog', { name: 'Name source song' })
+  await naming.getByLabel('Song name').fill('Clip song')
+  await naming.getByRole('button', { name: 'Add stems' }).click()
+  await page.getByRole('button', { name: 'Edit passage vocals.wav' }).click()
+  let editor = page.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+  await editor.getByLabel('Clip source start').fill('2')
+  await editor.getByLabel('Clip source end').fill('6')
+  await editor.getByLabel('Clip timeline start').fill('1')
+  await editor.getByRole('button', { name: 'Apply' }).click()
+  await page.getByRole('button', { name: 'Edit passage vocals.wav' }).click()
+  editor = page.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+  await editor.getByLabel('Split source time').fill('4')
+  await editor.getByRole('button', { name: 'Split', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Edit passage vocals.wav' })).toHaveCount(2)
+  const handle = page.getByRole('button', { name: 'Move vocals.wav' }).first()
+  const rect = await handle.boundingBox()
+  if (!rect) throw new Error('Move handle missing')
+  await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(rect.x + rect.width / 2 + 150, rect.y + rect.height / 2)
+  await page.mouse.up()
+  await page.getByRole('button', { name: 'Edit passage vocals.wav' }).first().click()
+  editor = page.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+  await expect(editor.getByLabel('Clip timeline start')).toHaveValue('1')
+  await editor.getByLabel('Clip timeline start').fill('2')
+  await editor.getByRole('button', { name: 'Apply' }).click()
+  await expect(editor.getByRole('alert')).toContainText('does not overlap')
+  await editor.getByRole('button', { name: 'Duplicate' }).click()
+  await expect(page.getByRole('button', { name: 'Edit passage vocals.wav' })).toHaveCount(3)
+  await page.getByRole('button', { name: 'Edit passage vocals.wav' }).last().click()
+  await page.getByRole('dialog', { name: 'Edit clip vocals.wav' }).getByRole('button', { name: 'Delete clip' }).click()
+  await expect(page.getByRole('button', { name: 'Edit passage vocals.wav' })).toHaveCount(2)
+})
+
+test('plays only a selected passage at its timeline position', async ({ page }) => {
+  await page.goto('/')
+  const result = await page.evaluate(async () => {
+    const url = '/transport.ts'
+    const { Transport }: typeof import('../app/transport') = await import(url)
+    const context = new OfflineAudioContext(1, 4000, 8000)
+    const buffer = context.createBuffer(1, 4000, 8000)
+    buffer.getChannelData(0).fill(0.5, 800, 2400)
+    const transport = new Transport(context, [buffer], [0], context.destination,
+      [{ sourceStart: 0.1, sourceEnd: 0.3, start: 0.2 }])
+    transport.play()
+    const audio = await context.startRendering()
+    return { before: audio.getChannelData(0)[800], during: audio.getChannelData(0)[2400], after: audio.getChannelData(0)[3600] }
+  })
+  expect(result.before).toBe(0)
+  expect(result.during).toBeCloseTo(0.5)
+  expect(result.after).toBe(0)
+})
+
+test('playback and export agree for separated passages', async ({ page }) => {
+  await page.goto('/')
+  const differences = await page.evaluate(async () => {
+    const transportUrl = '/transport.ts', exportUrl = '/export.ts'
+    const { Transport }: typeof import('../app/transport') = await import(transportUrl)
+    const { renderMix }: typeof import('../app/export') = await import(exportUrl)
+    const context = new OfflineAudioContext(2, 6000, 8000)
+    const buffer = context.createBuffer(1, 4000, 8000)
+    buffer.getChannelData(0).fill(0.4)
+    const clips = [{ start: 0.1, sourceStart: 0.05, sourceEnd: 0.15 }, { start: 0.4, sourceStart: 0.2, sourceEnd: 0.3 }]
+    const mix = clips.map(clip => ({ clip, buffer, song: { offset: 0 }, volume: 0.7, muted: false, solo: false }))
+    const player = new Transport(context, [buffer, buffer], [0, 0], context.destination, clips)
+    player.setMix(mix)
+    player.play()
+    const rendered = await context.startRendering()
+    const bytes = new DataView(await (await renderMix(mix, 8000)).arrayBuffer())
+    let max = 0
+    for (let i = 0; i < (bytes.byteLength - 44) / 8; i++) max = Math.max(max, Math.abs(rendered.getChannelData(0)[i] - bytes.getFloat32(44 + i * 8, true)))
+    return max
+  })
+  expect(differences).toBeLessThan(0.00001)
+})
+
+test('seeking into a clip fade resumes at the correct level', async ({ page }) => {
+  await page.goto('/')
+  const sample = await page.evaluate(async () => {
+    const url = '/transport.ts'
+    const { Transport }: typeof import('../app/transport') = await import(url)
+    const context = new OfflineAudioContext(1, 800, 8000)
+    const buffer = context.createBuffer(1, 8000, 8000)
+    buffer.getChannelData(0).fill(1)
+    const transport = new Transport(context, [buffer], [0], context.destination, [{ start: 0, sourceStart: 0, sourceEnd: 0.5 }])
+    transport.seek(0.0025)
+    transport.play()
+    return (await context.startRendering()).getChannelData(0)[0]
+  })
+  expect(sample).toBeCloseTo(0.5, 2)
+})
+
 test('both channels land on the same frames across a pause, resume and live seek', async ({ page }) => {
   await page.goto('/')
   const frames = await page.evaluate(async () => {

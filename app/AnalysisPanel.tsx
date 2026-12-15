@@ -179,6 +179,7 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
         </small>}
     </summary>
     <div className="analysis-body">
+    {stems.some(stem => stem.clips) && <p className="analysis-warning">Tempo and key matching are unavailable while the timeline contains edited passages.</p>}
     {(!analysis || analysis.status === 'analyzing') &&
       <p className="analysis-status">Analyzing {song.name}…</p>}
     {analysis?.status === 'failed' && <>

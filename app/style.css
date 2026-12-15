@@ -330,9 +330,12 @@ details[open] > .analysis-title::before, details[open] > .analysis-song::before 
 }
 .controls span { font: 500 11px var(--mono); width: 4ch; text-align: right }
 .row {
-  padding: 6px 0; background: linear-gradient(90deg,color-mix(in srgb,currentColor 6%,transparent),transparent);
+  position: relative; padding: 6px 0; background: linear-gradient(90deg,color-mix(in srgb,currentColor 6%,transparent),transparent);
   transition: opacity .12s;
 }
+.clip-edit { position: absolute; right: 4px; top: 4px; z-index: 2; border: 1px solid currentColor; border-radius: 4px; padding: 2px 6px; background: #25253b; color: inherit; font-size: 11px }
+.clip-handle { position: absolute; z-index: 2; bottom: 3px; background: #25253b; color: inherit; border: 1px solid currentColor; cursor: ew-resize; touch-action: none }
+.clip-handle.left { left: 0 } .clip-handle.right { right: 0 } .clip-handle.move { left: 45% }
 canvas { display: block; height: 100% }
 .head { position: absolute; top: 27px; bottom: 0; width: 1px; background: #e5fffa; box-shadow: 0 0 6px #87ffec }
 .head::before { content: ''; position: absolute; left: -5px; border: 5.5px solid transparent; border-top: 8px solid var(--aqua) }

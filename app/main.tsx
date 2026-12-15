@@ -4,7 +4,7 @@ import { FolderOpen, Pause, Play, SkipBack, Plus, Layers3 } from 'lucide-react'
 import '@fontsource-variable/space-grotesk'
 import '@fontsource/ibm-plex-mono/latin-500.css'
 import { Orbit, Ribbons } from './Orbit'
-import { Transport } from './transport'
+import { Transport, type ClipRange } from './transport'
 import { Mixer, newSong, soundOf, type KeyMatch, type Stem, type Song, type TempoMatch } from './Mixer'
 import { Separation } from './Separation'
 import { Library, type LibrarySong } from './Library'
@@ -27,6 +27,10 @@ import './style.css'
 const digits = (n: number) => String(Math.floor(n)).padStart(2, '0')
 const clock = (s: number) => digits(s / 60) + ':' + digits(s % 60)
 let stemSerial = 0
+
+function playbackClips(stems: Stem[]) {
+  return stems.flatMap<Stem & { clip?: ClipRange }>(stem => (stem.clips ?? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.buffer.duration }]).map(clip => ({ ...stem, clip })))
+}
 
 function App() {
   const input = useRef<HTMLInputElement>(null)
@@ -79,18 +83,19 @@ function App() {
     const current = stemsRef.current
     const old = transport.current
     const changed = current.length !== next.length || current.some((stem, i) =>
-      stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset)
+      stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset || stem.clips !== next[i]?.clips)
+    const clips = playbackClips(next)
     if (changed && audio.current) {
       playbackRequest.current++
       const position = old?.position ?? 0
       const playing = old?.playing ?? false
       old?.pause()
-      transport.current = new Transport(audio.current, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current!.input)
-      transport.current.setMix(next)
+      transport.current = new Transport(audio.current, clips.map(stem => stem.buffer), clips.map(stem => stem.song.offset), meter.current!.input, clips.map(stem => stem.clip))
+      transport.current.setMix(clips)
       transport.current.seek(position)
       if (playing && position < transport.current.duration) transport.current.play()
       refresh()
-    } else old?.setMix(next)
+    } else old?.setMix(clips)
     const present = new Set(next.map(stem => stem.id))
     for (const key of [...transformCache.current.keys()]) {
       const stemId = key.slice(0, key.indexOf(':'))
@@ -399,6 +404,7 @@ function App() {
 
   async function matchTempo(songId: string) {
     const current = stemsRef.current
+    if (current.some(stem => stem.clips)) { setError('Tempo matching is unavailable while the timeline contains edited passages.'); return }
     const songsList = songsFromStems(current)
     const reference = songsList[0]
     const song = songsList.find(item => item.id === songId)
@@ -478,6 +484,7 @@ function App() {
 
   async function applyKeyMatch(plan: KeyMatchPlan) {
     const current = stemsRef.current
+    if (current.some(stem => stem.clips)) { setError('Key matching is unavailable while the timeline contains edited passages.'); return }
     const songsList = songsFromStems(current)
     const reference = songsList[0]
     const owner = songsList.find(song => song.id === plan.ownerSongId)
@@ -619,8 +626,9 @@ function App() {
           const updated = { ...song, analysis }
           next = next.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem)
         }
-        transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current.input)
-        transport.current.setMix(next)
+        const clips = playbackClips(next)
+        transport.current = new Transport(context, clips.map(stem => stem.buffer), clips.map(stem => stem.song.offset), meter.current.input, clips.map(stem => stem.clip))
+        transport.current.setMix(clips)
         stemsRef.current = next
         setStems(next)
         refresh()
@@ -698,7 +706,7 @@ function App() {
     try {
       setExporting(true)
       setActivity(log => ['Rendering ' + handle.name + '…', ...log])
-      const wav = await renderMix(stems, audio.current.sampleRate)
+      const wav = await renderMix(playbackClips(stems), audio.current.sampleRate)
       const output = await handle.createWritable()
       await output.write(wav)
       await output.close()
