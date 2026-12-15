@@ -10,14 +10,22 @@ async function main() {
   const library = await fs.mkdtemp(path.join(os.tmpdir(), 'shenaniganz-desktop-test-'))
   env.SHENANIGANZ_LIBRARY_TEST_ROOT = library
   await fs.mkdir(path.join(library, 'Test song'))
-  await fs.writeFile(path.join(library, 'Test song', 'vocals.wav'), 'test audio')
+  const wav = Buffer.alloc(44 + 16000)
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32)
+  wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40)
+  await fs.writeFile(path.join(library, 'Test song', 'vocals.wav'), wav)
   if (packaged) {
     delete env.PYTHONHOME
     delete env.PYTHONPATH
     if (process.platform === 'win32') env.PATH = path.join(process.env.SystemRoot, 'System32')
+    if (process.platform === 'darwin') env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
   }
   const desktop = await _electron.launch({
-    ...(packaged ? { executablePath: path.resolve('media/desktop-release/win-unpacked/Sound Shenaniganz.exe') } : {}),
+    ...(packaged ? { executablePath: path.resolve(process.platform === 'darwin'
+      ? 'media/desktop-release/mac-arm64/Sound Shenaniganz.app/Contents/MacOS/Sound Shenaniganz'
+      : 'media/desktop-release/win-unpacked/Sound Shenaniganz.exe') } : {}),
     args: [...(packaged ? [] : ['.']), '--user-data-dir=' + path.resolve('media/electron-test-profile')],
     env, timeout: 30000 })
   try {
@@ -29,6 +37,12 @@ async function main() {
     const pickers = await page.evaluate(() => [typeof window.showDirectoryPicker, typeof window.showSaveFilePicker])
     if (pickers.some(value => value !== 'function')) throw new Error('Desktop file pickers are unavailable: ' + pickers.join(', '))
     console.log('Desktop window opened; file picker APIs are available.')
+    await page.getByRole('region', { name: 'Library' }).getByText('Test song').click()
+    await page.getByRole('button', { name: 'Add all stems from Test song' }).click()
+    await page.getByText('1 stem', { exact: true }).waitFor({ timeout: 10000 })
+    await page.getByRole('button', { name: 'Play', exact: true }).click()
+    await page.getByRole('button', { name: 'Pause', exact: true }).waitFor({ timeout: 10000 })
+    console.log('Library stem loaded and playback started.')
     if (process.argv.includes('--processor') || packaged) {
       const result = await page.evaluate(async () => {
         const samples = 44100

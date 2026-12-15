@@ -57,3 +57,4 @@ htmlcov/
 
 #Library assets
 /library
+.DS_Store

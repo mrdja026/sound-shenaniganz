@@ -1,7 +1,7 @@
 export class Meter {
   private constructor(readonly input: AudioWorkletNode) {}
   static async create(context: AudioContext, report: (peak: number) => void) {
-    await context.audioWorklet.addModule(new URL('./meter-worklet.js', import.meta.url))
+    await context.audioWorklet.addModule(new URL('./meter-worklet.js?no-inline', import.meta.url))
     const node = new AudioWorkletNode(context, 'output-meter', {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2,
     })
