@@ -1069,7 +1069,7 @@ function App() {
         onMatchTempo={matchTempo} onRevertTempo={revertTempoMatch}
         onApplyKeyMatch={applyKeyMatch} onRevertKeyMatch={revertKeyMatch} />
       <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
-        clock={clock} loading={!!loading || separating} />
+        clock={clock} loading={!!loading || separating} saveWorkspace={() => void saveWorkspace()} saveDisabled={!workspaceId || !!loading || separating} workspaceStatus={workspaceStatus} />
     </>}
   </main>
 }
