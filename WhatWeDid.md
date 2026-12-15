@@ -1,4 +1,17 @@
-# Handoff: persistent library and simpler song workflow
+# Apple Silicon packaging handoff
+
+Last updated: 2026-12-15. Current branch: `apple-silicon-packaging`. The library handoff below is historical where its branch, package status, or validation claims differ from this section.
+
+- Chose Electron for the first Apple Silicon package, retaining the existing desktop integration and bundled processor. The goal is an unsigned DMG that can be shared via GitHub; signing and notarization are not configured.
+- To build the DMG from a fresh Apple Silicon checkout, follow **Build an Apple Silicon DMG** in `README.md` or **Apple Silicon** in `docs/desktop.md`. The steps install Node dependencies, create a Python 3.12 environment with uv, download and verify the checkpoint, freeze the processor, and run electron-builder for arm64. Output is `media/desktop-release/Sound Shenaniganz-0.1.0-arm64.dmg` for version 0.1.0; generated files and environments under `media/` are ignored by Git.
+- `scripts/build-processor.mjs` bundles Homebrew FFmpeg and its shared libraries with adjusted paths. The package includes the processor, checkpoint and FFmpeg; recipients do not need a development Python or Node installation. Review dependency licenses before distribution.
+- Fixed a packaged playback failure: Vite had inlined the output meter worklet as a data URL, which Electron failed to load. `app/meter.ts` now requests a separate worklet asset. The packaged smoke test checks that a library stem loads and playback starts as well as running CPU separation, analysis and transformation.
+- The unsigned DMG was rebuilt successfully. The packaged smoke test passed with Homebrew removed from PATH, and a copy of the user's six Fugees stems loaded and started playback. This does not establish audible quality or validate native dialogs and export end to end. Apple GPU processing remains unvalidated; automatic mode can fall back to CPU. Gatekeeper may require recipients to allow the unsigned, unnotarized app in Privacy & Security.
+- The lockfile was updated during setup because `npm ci` failed with the installed npm version. The packaging changes and documentation are in the working tree; check `git status` before further work.
+
+---
+
+# Historical handoff: persistent library and simpler song workflow
 
 Last updated: 2026-12-15. This handoff covers the library work and the next manual verification steps. The earlier matching and Electron handoff is preserved below as historical context; where it differs from this section, this section is newer.
 

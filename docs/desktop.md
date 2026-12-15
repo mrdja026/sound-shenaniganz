@@ -23,4 +23,16 @@ For development, `npm run desktop:start` runs the built processor in an Electron
 
 ## Apple Silicon
 
-Build on an Apple Silicon Mac with native Python 3.12 and FFmpeg, using `media/desktop-env/bin/python` and installing the macOS PyTorch and TorchAudio wheels instead of the Windows CUDA wheels. Run the same processor and installer commands on that Mac. GPU compatibility, file dialogs, signing, notarization, and the packaged application require hands-on validation before distribution.
+Build on an Apple Silicon Mac with Node.js 22+, uv, and Homebrew FFmpeg on PATH:
+
+```sh
+npm install
+uv venv --python 3.12 media/desktop-env
+uv pip install --python media/desktop-env/bin/python torch==2.6.0 torchaudio==2.6.0 demucs==4.0.1 soundfile==0.13.1 librosa==0.10.2.post1 pedalboard==0.9.26 numba==0.68.1 numpy==2.3.5 pyinstaller==6.22.3
+media/desktop-env/bin/python -c 'from validate_gpu import ensure_checkpoint, CHECKPOINT; ensure_checkpoint(CHECKPOINT)'
+npm run desktop:processor
+CSC_IDENTITY_AUTO_DISCOVERY=false npm run desktop:installer -- --arm64
+npm run desktop:test-packaged
+```
+
+The processor build copies Homebrew's FFmpeg libraries into the package and adjusts their paths. Review bundled dependency licenses before distribution. The DMG in `media/desktop-release/` is unsigned and not notarized; macOS Gatekeeper will warn recipients and may require them to explicitly allow it in Privacy & Security. Apple GPU compatibility still needs validation on the target Mac; automatic mode can fall back to CPU.
