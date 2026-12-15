@@ -164,8 +164,9 @@ function ClipEditor({ stem, clip, snapEnabled, normalize, save, split, duplicate
   </dialog>
 }
 
-export function Mixer({ stems, songs, update, duration, position, seek, loading, clock, saveWorkspace, saveDisabled, workspaceStatus }: {
+export function Mixer({ stems, songs, update, arrange, duration, position, seek, loading, clock, saveWorkspace, saveDisabled, workspaceStatus }: {
   stems: Stem[], songs: Song[], update: (next: Stem[]) => void, duration: number, position: number,
+  arrange: (next: Stem[]) => void,
   seek: (seconds: number) => void, loading: boolean, clock: (seconds: number) => string, saveWorkspace: () => void, saveDisabled: boolean, workspaceStatus: string
 }) {
   const [editing, edit] = useState<number | null>(null)
@@ -197,7 +198,7 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
     const replacement = { ...song, offset: nextOffset }
     const delta = nextOffset - song.offset
     if (stems.some(stem => stem.song.id === song.id && stem.clips?.some(clip => clip.start + delta < 0))) return
-    update(stems.map(stem => stem.song.id === song.id ? { ...stem, song: replacement, clips: stem.clips?.map(clip => ({ ...clip, start: clip.start + delta })) } : stem))
+    if (delta !== 0) arrange(stems.map(stem => stem.song.id === song.id ? { ...stem, song: replacement, clips: stem.clips?.map(clip => ({ ...clip, start: clip.start + delta })) } : stem))
   }
   function snapped(song: Song, offset: number) {
     return snap && reference ? snapOffsetToGrid(offset, song, reference) :
@@ -264,7 +265,7 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
         JSON.stringify(stem.song.tempoMatch) === JSON.stringify(originalStem.song.tempoMatch) &&
         JSON.stringify(stem.song.keyMatch) === JSON.stringify(originalStem.song.keyMatch)
       if (next !== drag.clip && stem && !matching && sameMatch && JSON.stringify(currentClips) === JSON.stringify(drag.clips) && !clipsOverlap({ ...stem, clips: nextClips }, tempoRatio(stem)))
-        update(latest.map(item => item.id === stem.id ? { ...item, clips: nextClips } : item))
+        arrange(latest.map(item => item.id === stem.id ? { ...item, clips: nextClips } : item))
       else if (next !== drag.clip) setClipNotice('The passage changed while you were dragging. Please try again.')
       setClipDrag(null)
       setClipPreview(null)
@@ -378,7 +379,7 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
             const next = editClip(stem, clip, clips, clipIndex, mode, (event.key === 'ArrowLeft' ? -1 : 1) * step)
             const nextClips = clips.map((value, n) => n === clipIndex ? next : value)
             if (clipsOverlap({ ...stem, clips: nextClips }, tempoRatio(stem))) { setClipNotice('The passage would overlap another passage.'); return }
-            if (JSON.stringify(next) !== JSON.stringify(clip)) update(stems.map(item => item.id === stem.id ? { ...item, clips: nextClips } : item))
+            if (JSON.stringify(next) !== JSON.stringify(clip)) arrange(stems.map(item => item.id === stem.id ? { ...item, clips: nextClips } : item))
           }} onPointerDown={event => {
             event.preventDefault()
             if (matchingActive) { setClipNotice('Wait for matching to finish before editing this passage.'); return }
@@ -416,7 +417,7 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
       if (!clip) return null
       const matching = stem.song.tempoMatch?.status === 'processing' || stem.song.keyMatch?.status === 'processing'
       if (matching) return <dialog open aria-label={'Edit clip ' + stem.name}><p>Wait for matching to finish before editing this passage.</p><button onClick={() => setClipEditing(null)}>Close</button></dialog>
-      const replace = (next: ClipRange[]) => update(next.length ? stems.map((item, i) => i === index ? { ...item, clips: next } : item) : stems.filter((_, i) => i !== index))
+      const replace = (next: ClipRange[]) => arrange(next.length ? stems.map((item, i) => i === index ? { ...item, clips: next } : item) : stems.filter((_, i) => i !== index))
       return <ClipEditor stem={stem} clip={clip} snapEnabled={snap && !!grid} close={() => setClipEditing(null)} normalize={requested => {
         if (!snap || !grid || !Object.values(requested).every(Number.isFinite)) return requested
         const next = { ...requested }

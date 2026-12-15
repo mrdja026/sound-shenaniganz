@@ -119,6 +119,8 @@ Each stem starts as a full-length passage. Use its edge handles to trim it and t
 
 Select a passage to reveal its controls; selecting with the keyboard leaves the playhead in place, while clicking a passage also seeks to that point. Use the zoom controls and horizontal scrollbar for precise work, or **Full arrangement** to return to the overview. When a reference beat grid is available, snapping is on by default for movement and trimming, including numeric edits; turn it off for exact unsnapped positions. The selected passage's handles also accept arrow keys (one beat when snapping, otherwise 0.01 seconds; Shift uses one second when snapping is off). Playback, snap and workspace saving remain accessible above the timeline while scrolling.
 
+Use **Undo** and **Redo** in the playback controls for passage and group placement edits, including beat alignment. History lasts only for the active workspace session. Adding or reassigning stems, changing matching, or reopening or switching workspaces clears it so an older edit cannot restore incompatible audio.
+
 ## Align songs
 
 Drag a song's alignment handle left or right to move all of its stems together. Click its name above the timeline to enter an offset in seconds or remove it from the mix. Offsets cannot be negative, and the song keeps its original speed. Removing a song leaves its files on disk.

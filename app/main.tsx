@@ -35,6 +35,7 @@ function playbackClips(stems: Stem[]) {
 type SavedStem = Omit<Stem, 'buffer' | 'originalBuffer' | 'sourceFile'>
 type Workspace = { id: string, name: string, stems: SavedStem[] }
 type WorkspaceStore = { version: 1, active: string, workspaces: Workspace[], revision?: number }
+type ArrangementEdit = { before: Stem[], after: Stem[] }
 
 function savedStems(stems: Stem[]): SavedStem[] {
   return stems.map(({ buffer: _buffer, originalBuffer: _original, sourceFile: _file, song, ...stem }) => {
@@ -69,6 +70,9 @@ function App() {
   const [correctionFailures, setCorrectionFailures] = useState<Record<string, string>>({})
   const [analysisTick, setAnalysisTick] = useState(0)
   const stemsRef = useRef<Stem[]>([])
+  const history = useRef<{ undo: ArrangementEdit[], redo: ArrangementEdit[] }>({ undo: [], redo: [] })
+  const historyMutation = useRef(false)
+  const [, setHistoryRevision] = useState(0)
   const analysisBusy = useRef(false)
   const libraryAdding = useRef(false)
   const addingFiles = useRef(false)
@@ -195,6 +199,7 @@ function App() {
   }
 
   function activateWorkspace(restored: Stem[]) {
+    clearHistory()
     const context = audio.current!
     transport.current?.pause()
     const clips = playbackClips(restored)
@@ -295,6 +300,7 @@ function App() {
       const empty = copy ? undefined : await decodeWorkspace(item)
       await persistWorkspace(next)
       if (empty) activateWorkspace(empty)
+      else clearHistory()
       workspaceStore.current = next; setWorkspaceList(next.workspaces); setWorkspaceId(item.id); workspaceDirty.current = false; setWorkspaceStatus('Saved')
       setWorkspaceNameMode(undefined)
     } catch (error) { setWorkspaceStatus('Could not create workspace: ' + String(error)) }
@@ -370,6 +376,20 @@ function App() {
     const current = stemsRef.current
     const next = prepareMembershipChange(current, proposed)
     if (!next) return false
+    const matchedDependencies = new Set<string>()
+    for (const edit of [...history.current.undo, ...history.current.redo]) for (const stem of [...edit.before, ...edit.after]) {
+      const { tempoMatch, keyMatch } = stem.song
+      if (tempoMatch?.status === 'applied') { matchedDependencies.add(stem.song.id); matchedDependencies.add(tempoMatch.referenceId) }
+      if (keyMatch?.status === 'applied') { matchedDependencies.add(stem.song.id); matchedDependencies.add(keyMatch.referenceId); matchedDependencies.add(keyMatch.targetSongId) }
+    }
+    if (!historyMutation.current && (history.current.undo.length || history.current.redo.length) &&
+      (current.length !== next.length || current.some((stem, i) => stem.id !== next[i]?.id || stem.buffer !== next[i]?.buffer ||
+        stem.libraryStemId !== next[i]?.libraryStemId || stem.librarySongId !== next[i]?.librarySongId || stem.sourceFile !== next[i]?.sourceFile ||
+        stem.sound !== next[i]?.sound || stem.song.id !== next[i]?.song.id || stem.song.name !== next[i]?.song.name || stem.song.color !== next[i]?.song.color ||
+        stem.song.offset !== next[i]?.song.offset || JSON.stringify(stem.clips) !== JSON.stringify(next[i]?.clips) ||
+        (matchedDependencies.has(stem.song.id) && (stem.song.analysis?.manualBpm !== next[i]?.song.analysis?.manualBpm ||
+          JSON.stringify(stem.song.analysis?.manualKey) !== JSON.stringify(next[i]?.song.analysis?.manualKey))) ||
+        JSON.stringify(stem.song.tempoMatch) !== JSON.stringify(next[i]?.song.tempoMatch) || JSON.stringify(stem.song.keyMatch) !== JSON.stringify(next[i]?.song.keyMatch)))) clearHistory()
     const old = transport.current
     const changed = current.length !== next.length || current.some((stem, i) =>
       stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset || stem.clips !== next[i]?.clips)
@@ -393,6 +413,80 @@ function App() {
     stemsRef.current = next
     setStems(next)
     return true
+  }
+
+  function clearHistory() {
+    history.current = { undo: [], redo: [] }
+    setHistoryRevision(value => value + 1)
+  }
+
+  function arrange(next: Stem[]) {
+    const before = stemsRef.current
+    historyMutation.current = true
+    let applied: boolean
+    try {
+      applied = update(next)
+      if (applied) {
+        const stable = invalidateMatches(stemsRef.current)
+        if (stable !== stemsRef.current) applied = update(stable)
+      }
+    } finally { historyMutation.current = false }
+    if (applied) {
+      const after = stemsRef.current
+      if (JSON.stringify(savedStems(before)) === JSON.stringify(savedStems(after))) return
+      history.current.undo.push({ before, after })
+      history.current.redo = []
+      setHistoryRevision(value => value + 1)
+    }
+  }
+
+  function travel(direction: 'undo' | 'redo') {
+    const source = history.current[direction]
+    const edit = source[source.length - 1]
+    if (!edit) return
+    const current = stemsRef.current
+    const expected = direction === 'undo' ? edit.after : edit.before
+    const target = direction === 'undo' ? edit.before : edit.after
+    if (current.length !== expected.length || expected.some(stem => {
+      const actual = current.find(item => item.id === stem.id)
+      return !actual || actual.buffer !== stem.buffer || actual.originalBuffer !== stem.originalBuffer || actual.song.id !== stem.song.id ||
+        actual.song.offset !== stem.song.offset || JSON.stringify(actual.clips) !== JSON.stringify(stem.clips) ||
+        JSON.stringify(actual.song.tempoMatch) !== JSON.stringify(stem.song.tempoMatch) || JSON.stringify(actual.song.keyMatch) !== JSON.stringify(stem.song.keyMatch)
+    })) {
+      setError('The arrangement or matching changed since this edit. Undo history was cleared to protect the mix.')
+      clearHistory()
+      return
+    }
+    const songs = new Map<string, Song>()
+    const changedMatches = new Set(target.filter(stem => {
+      const before = expected.find(item => item.song.id === stem.song.id)?.song
+      return (stem.song.tempoMatch?.status === 'applied' || stem.song.keyMatch?.status === 'applied' || before?.tempoMatch?.status === 'applied' || before?.keyMatch?.status === 'applied') &&
+        (JSON.stringify(before?.tempoMatch) !== JSON.stringify(stem.song.tempoMatch) || JSON.stringify(before?.keyMatch) !== JSON.stringify(stem.song.keyMatch))
+    }).map(stem => stem.song.id))
+    const next = target.map(stem => {
+      const actual = current.find(item => item.id === stem.id)
+      const source = actual ?? stem
+      let song = songs.get(stem.song.id)
+      if (!song) {
+        song = { ...source.song, offset: stem.song.offset, ...(changedMatches.has(stem.song.id) ? { analysis: stem.song.analysis, tempoMatch: stem.song.tempoMatch, keyMatch: stem.song.keyMatch } : {}) }
+        songs.set(stem.song.id, song)
+      }
+      return { ...source, buffer: changedMatches.has(stem.song.id) ? stem.buffer : source.buffer, clips: stem.clips, song }
+    })
+    if (next.some(stem => clipsOverlap(stem, tempoRatio(stem)))) {
+      setError('This history action would create overlapping passages or invalidate matching.')
+      return
+    }
+    historyMutation.current = true
+    let applied: boolean
+    try { applied = update(next) } finally { historyMutation.current = false }
+    if (!applied) {
+      setError('This history action would create overlapping passages or invalidate matching.')
+      return
+    }
+    source.pop()
+    history.current[direction === 'undo' ? 'redo' : 'undo'].push(edit)
+    setHistoryRevision(value => value + 1)
   }
 
   function releaseCache(stemsToRelease: Stem[]) {
@@ -671,10 +765,9 @@ function App() {
     update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
   }
 
-  useEffect(() => {
-    const current = stemsRef.current
+  function invalidateMatches(current: Stem[]) {
     const songsList = songsFromStems(current)
-    if (!songsList.length) return
+    if (!songsList.length) return current
     const reference = songsList[0]
     const referenceBpm = effectiveBpm(reference.analysis)
     function tempoValid(song: Song) {
@@ -742,8 +835,8 @@ function App() {
       releaseCache(songStems)
       updatedSongs.set(song.id, nextSong)
     }
-    if (!updatedSongs.size) return
-    update(current.map(stem => {
+    if (!updatedSongs.size) return current
+    return current.map(stem => {
       const nextSong = updatedSongs.get(stem.song.id)
       if (!nextSong) return stem
       return {
@@ -751,7 +844,12 @@ function App() {
         buffer: restored.has(stem.id) ? stem.originalBuffer : stem.buffer,
         song: nextSong,
       }
-    }))
+    })
+  }
+  useEffect(() => {
+    const current = stemsRef.current
+    const next = invalidateMatches(current)
+    if (next !== current) update(next)
   }, [stems])
 
   async function matchTempo(songId: string) {
@@ -840,7 +938,7 @@ function App() {
       return
     }
     const updated = { ...song, offset }
-    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated, clips: stem.clips?.map(clip => ({ ...clip, start: clip.start + delta })) } : stem))
+    if (delta !== 0) arrange(current.map(stem => stem.song.id === songId ? { ...stem, song: updated, clips: stem.clips?.map(clip => ({ ...clip, start: clip.start + delta })) } : stem))
   }
 
   async function applyKeyMatch(plan: KeyMatchPlan) {
@@ -995,6 +1093,7 @@ function App() {
         const prepared = prepareMembershipChange(stemsRef.current, next)
         if (!prepared) return
         next = prepared
+        clearHistory()
         const clips = playbackClips(next)
         transport.current = new Transport(context, clips.map(stem => stem.buffer), clips.map(stem => stem.song.offset), meter.current.input, clips.map(stem => stem.clip))
         transport.current.setMix(clips)
@@ -1163,6 +1262,8 @@ function App() {
       <button onClick={() => void persistCorrection(id).catch(() => {})}>Retry correction save</button>
     </p>)}
     <section className="transport" aria-label="Playback">
+      <button disabled={!history.current.undo.length || !!loading || separating} onClick={() => travel('undo')}>Undo</button>
+      <button disabled={!history.current.redo.length || !!loading || separating} onClick={() => travel('redo')}>Redo</button>
       <button aria-label="Return to start" disabled={!duration || !!loading} onClick={() => seek(0)}>
         <SkipBack fill="currentColor" size={19} />
       </button>
@@ -1204,7 +1305,7 @@ function App() {
         onManualKey={setManualKey} onRetry={retryAnalysis}
         onMatchTempo={matchTempo} onRevertTempo={revertTempoMatch} onAlign={alignSong}
         onApplyKeyMatch={applyKeyMatch} onRevertKeyMatch={revertKeyMatch} />
-      <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
+      <Mixer stems={stems} songs={songs} update={update} arrange={arrange} duration={duration} position={position} seek={seek}
         clock={clock} loading={!!loading || separating} saveWorkspace={() => void saveWorkspace()} saveDisabled={!workspaceId || !!loading || separating} workspaceStatus={workspaceStatus} />
     </>}
   </main>

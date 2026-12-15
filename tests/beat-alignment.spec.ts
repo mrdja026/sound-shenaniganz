@@ -156,6 +156,9 @@ test('beat alignment chooses a later bar rather than moving a passage before zer
   await expect(page.getByLabel('Tempo match Passage')).toBeVisible()
   await expect(page.getByLabel('Analysis Passage')).toContainText('Proposed movement: +2.100 s')
   await page.getByRole('button', { name: 'Apply beat alignment for Passage' }).click()
+  await page.getByRole('button', { name: 'Undo', exact: true }).click()
+  await expect(page.getByLabel('Offset Passage')).toHaveText('3.00 s')
+  await page.getByRole('button', { name: 'Redo', exact: true }).click()
   await expect(page.getByLabel('Offset Passage')).toHaveText('5.10 s')
 })
 
