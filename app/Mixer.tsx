@@ -8,7 +8,6 @@ import { Waveform } from './Waveform'
 const colors = ['#ff855f', '#7ad9bb', '#ac97fa', '#f9ce81', '#91bdf3', '#f398b7']
 const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
 const icons = new Map(Object.entries({ Vocals: MicVocal, Drums: Drum, Bass: Waves, Guitar, Piano, Other: Cable }))
-let songSerial = 0
 
 export type TempoMatch = {
   status: 'processing' | 'applied' | 'failed' | 'stale'
@@ -55,6 +54,7 @@ export type Stem = Mix & {
   song: Song
   sound: string
   clips?: ClipRange[]
+  sourceFile?: File
 }
 
 export function newSong(songs: Song[], name: string): Song {
@@ -66,7 +66,7 @@ export function newSong(songs: Song[], name: string): Song {
   }
   let label = name
   for (let i = 2; songs.some(song => song.name === label); i++) label = name + ' (' + i + ')'
-  return { id: 'song-' + (++songSerial), name: label, color, offset: 0 }
+  return { id: 'song-' + crypto.randomUUID(), name: label, color, offset: 0 }
 }
 
 export function soundOf(name: string, stems: Stem[]) {

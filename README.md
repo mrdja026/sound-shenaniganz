@@ -72,9 +72,15 @@ If setup fails, check [the validated model and hardware notes](docs/separation-m
 
 The first run downloads model weights and can take longer. Keep the app open while it processes. You can also import an existing WAV folder with **Add folder**, or add individual WAV files with **Add stems**.
 
-The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library remains available after restart while the timeline starts empty. Edit a song's title and artist from its library entry.
+The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library and most recent workspace remain available after restart. Edit a song's title and artist from its library entry.
 
 The library analyzes each song using all available stems, even before any are added to the timeline. Expand a song to see its BPM, key, confidence and any failure, or to retry analysis and save corrections. Unidentified stems are included as pitched audio until you identify them; tempo without a recognized drum stem is a lower-confidence fallback. Adding only selected stems carries the whole-song analysis into matching. Corrections survive restarts and reanalysis; changing the files or their stem types triggers a fresh analysis when the library is scanned. Analysis is an estimate, so check the results by ear.
+
+## Save a workspace
+
+The app creates an Untitled workspace and autosaves changes every 10 seconds. Use **Save workspace** to save immediately, **Save as** to create an independent copy, or **New workspace** and the workspace selector to switch mixes. The most recently selected workspace reopens on launch. Workspaces use a versioned JSON file in the active library's `.workspaces` directory and reference library audio instead of duplicating it. They are local to that library and are not portable audio packages.
+
+Directly added WAVs must be copied into the library before saving; use **Import timeline files to library** to do this while keeping their existing clip edits. Revert active tempo or key matches before saving: restoring matched audio is planned separately. Save errors remain visible and unsaved changes are protected when switching or closing. If a referenced stem is missing or too short, the workspace will not open until the library file is restored; interactive relinking is planned separately.
 
 Use **Import stem files** or **Import song folder** in the library to copy existing WAVs into a new library song. Choose the source song name and identify any unfamiliar stem names before importing. WAVs placed directly in a library song folder are discovered on launch; expand the song to assign a type to any unfamiliar files. Importing does not change the original files or the timeline.
 

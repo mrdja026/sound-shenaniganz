@@ -32,6 +32,17 @@ function playbackClips(stems: Stem[]) {
   return stems.flatMap<Stem & { clip?: ClipRange }>(stem => (stem.clips ?? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.buffer.duration }]).map(clip => ({ ...stem, clip })))
 }
 
+type SavedStem = Omit<Stem, 'buffer' | 'originalBuffer' | 'sourceFile'>
+type Workspace = { id: string, name: string, stems: SavedStem[] }
+type WorkspaceStore = { version: 1, active: string, workspaces: Workspace[], revision?: number }
+
+function savedStems(stems: Stem[]): SavedStem[] {
+  return stems.map(({ buffer: _buffer, originalBuffer: _original, sourceFile: _file, song, ...stem }) => {
+    const { analysis: _analysis, tempoMatch: _tempo, keyMatch: _key, ...source } = song
+    return { ...stem, song: source }
+  })
+}
+
 function App() {
   const input = useRef<HTMLInputElement>(null)
   const folder = useRef<HTMLInputElement>(null)
@@ -43,6 +54,8 @@ function App() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
   const [separating, setSeparating] = useState(false)
+  const processingRef = useRef(false)
+  processingRef.current = !!loading || separating
   const [libraryRevision, setLibraryRevision] = useState(0)
   const [libraryRetry, setLibraryRetry] = useState<{ id: string, serial: number }>()
   const [pendingFiles, setPendingFiles] = useState<File[]>([])
@@ -57,11 +70,233 @@ function App() {
   const stemsRef = useRef<Stem[]>([])
   const analysisBusy = useRef(false)
   const libraryAdding = useRef(false)
+  const addingFiles = useRef(false)
   const librarySongsRef = useRef<LibrarySong[]>([])
   const matchingSongs = useRef(new Set<string>())
   const transformCache = useRef(new Map<string, AudioBuffer>())
+  const workspaceStore = useRef<WorkspaceStore>({ version: 1, active: '', workspaces: [] })
+  const workspaceReady = useRef(false)
+  const workspaceBusyRef = useRef(false)
+  const workspaceDirty = useRef(false)
+  const workspaceSaveError = useRef('')
+  const savedSignature = useRef('[]')
+  const workspaceQueue = useRef<Promise<void>>(Promise.resolve())
+  const [workspaceList, setWorkspaceList] = useState<Workspace[]>([])
+  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceStatus, setWorkspaceStatus] = useState('Loading workspace…')
+  const [workspaceBusy, setWorkspaceBusy] = useState(true)
+  const [workspaceRecovery, setWorkspaceRecovery] = useState('')
+  const [workspaceNameMode, setWorkspaceNameMode] = useState<'new' | 'copy'>()
+  const [workspaceName, setWorkspaceName] = useState('')
   const duration = transport.current?.duration ?? 0
   const songs = useMemo(() => songsFromStems(stems), [stems])
+
+  async function persistWorkspace(store: WorkspaceStore) {
+    store.revision ??= 0
+    const response = await fetch('/api/workspaces', { method: 'PUT', headers: { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(store) })
+    if (!response.ok) throw new Error(await response.text() || 'Could not save workspace')
+    store.revision = (await response.json() as { revision: number }).revision
+  }
+
+  function workspaceHasChanges(current: Stem[]) {
+    return JSON.stringify(savedStems(current)) !== savedSignature.current || current.some(stem => stem.song.tempoMatch?.status === 'applied' || stem.song.tempoMatch?.status === 'processing' || stem.song.keyMatch?.status === 'applied' || stem.song.keyMatch?.status === 'processing')
+  }
+
+  async function saveWorkspace() {
+    if (!workspaceReady.current) return false
+    const current = stemsRef.current
+    if (current.some(stem => !stem.libraryStemId || !stem.librarySongId)) {
+      workspaceSaveError.current = 'Use Import stem files in the library before saving direct WAV files.'
+      setWorkspaceStatus(workspaceSaveError.current)
+      return false
+    }
+    if (current.some(stem => stem.song.tempoMatch?.status === 'applied' || stem.song.tempoMatch?.status === 'processing' || stem.song.keyMatch?.status === 'applied' || stem.song.keyMatch?.status === 'processing')) {
+      workspaceSaveError.current = 'Revert tempo and key matching before saving; restoring matches is not yet available.'
+      setWorkspaceStatus(workspaceSaveError.current)
+      return false
+    }
+    const saved = savedStems(current)
+    const signature = JSON.stringify(saved)
+    const store = workspaceStore.current
+    const snapshot: WorkspaceStore = { ...store, workspaces: store.workspaces.map(item => item.id === store.active ? { ...item, stems: saved } : item) }
+    setWorkspaceStatus('Saving…')
+    try {
+      const queued = workspaceQueue.current.catch(() => {}).then(() => { snapshot.revision = workspaceStore.current.revision; return persistWorkspace(snapshot) })
+      workspaceQueue.current = queued
+      await queued
+      workspaceStore.current = snapshot
+      setWorkspaceList(snapshot.workspaces)
+      savedSignature.current = signature
+      workspaceSaveError.current = ''
+      workspaceDirty.current = workspaceHasChanges(stemsRef.current)
+      setWorkspaceStatus(workspaceDirty.current ? 'Unsaved changes' : 'Saved')
+      return !workspaceDirty.current
+    } catch (error) { workspaceDirty.current = true; workspaceSaveError.current = 'Save failed: ' + String(error); setWorkspaceStatus(workspaceSaveError.current); return false }
+  }
+
+  async function importTimelineFiles() {
+    if (workspaceBusyRef.current) return
+    workspaceBusyRef.current = true; setWorkspaceBusy(true)
+    const headers = { 'X-Stem-Request': '1' }
+    try {
+      const direct = stemsRef.current.filter(stem => !stem.libraryStemId)
+      const songs = [...new Map(direct.map(stem => [stem.song.id, stem.song])).values()]
+      for (const song of songs) {
+        const group = stemsRef.current.filter(stem => stem.song.id === song.id && !stem.libraryStemId)
+        if (group.some(stem => !stem.sourceFile)) throw new Error('Original files are not available for ' + song.name)
+        const started = await fetch('/api/library/imports', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: song.name }) })
+        if (!started.ok) throw new Error('Could not start library import')
+        let id = (await started.json() as { id: string }).id
+        try {
+          for (const stem of group) {
+            const kind = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other'].find(item => item.toLowerCase() === stem.sound.toLowerCase()) ?? 'Other'
+            const response = await fetch('/api/library/imports/' + id + '/files', { method: 'POST', headers: { ...headers, 'X-Stem-Name': encodeURIComponent(stem.id + '.wav'), 'X-Stem-Kind': kind }, body: stem.sourceFile })
+            if (!response.ok) throw new Error('Could not import ' + stem.name)
+          }
+          const check = await fetch('/api/library/imports/' + id + '/duplicates', { headers })
+          if (!check.ok) throw new Error('Could not check library duplicates')
+          const matches = (await check.json() as { matches: { identical: boolean }[] }).matches
+          if (matches.length && !window.confirm(matches.some(match => match.identical) ? 'Matching audio is already in the library. Keep a separate copy?' : 'A song with this name is already in the library. Keep a separate copy?')) throw new Error('Import cancelled')
+          const response = await fetch('/api/library/imports/' + id + '/finish', { method: 'POST', headers })
+          if (!response.ok) throw new Error('Could not save imported stems')
+          const result = await response.json() as { songId: string, imported: { original: string, id: string }[], failed: string[] }
+          id = ''
+          const ids = new Map(result.imported.map(item => [item.original.replace(/\.wav$/i, ''), item.id]))
+          update(stemsRef.current.map(stem => ids.has(stem.id) ? { ...stem, librarySongId: result.songId, libraryStemId: ids.get(stem.id), sourceFile: undefined } : stem))
+          setLibraryRevision(value => value + 1)
+          if (result.failed.length) throw new Error('Could not import some files: ' + result.failed.join(', '))
+        } finally { if (id) await fetch('/api/library/imports/' + id, { method: 'DELETE', headers }).catch(() => {}) }
+      }
+      workspaceSaveError.current = ''; setWorkspaceStatus('Files imported. Save the workspace.')
+    } catch (error) { workspaceSaveError.current = 'Import failed: ' + String(error); setWorkspaceStatus(workspaceSaveError.current) }
+    finally { workspaceBusyRef.current = false; setWorkspaceBusy(false) }
+  }
+
+  async function decodeWorkspace(workspace: Workspace) {
+    const context = audio.current ??= new AudioContext()
+    meter.current ??= await Meter.create(context, value => { setPeak(value); if (value >= 1) setClipped(true) })
+    const restored: Stem[] = []
+    const restoredSongs = new Map<string, Song>()
+    for (const saved of workspace.stems) {
+      const response = await fetch('/api/library/stems/' + encodeURIComponent(saved.libraryStemId ?? ''), { headers: { 'X-Stem-Request': '1' } })
+      if (!response.ok) throw new Error('Missing stem: ' + saved.name)
+      const buffer = await context.decodeAudioData(await response.arrayBuffer())
+      if (saved.clips?.some(clip => clip.sourceEnd > buffer.duration)) throw new Error('Stem is too short for a saved passage: ' + saved.name)
+      const song = restoredSongs.get(saved.song.id) ?? saved.song
+      restoredSongs.set(song.id, song)
+      restored.push({ ...saved, song, buffer, originalBuffer: buffer })
+      const serial = /^stem-(\d+)$/.exec(saved.id)
+      if (serial) stemSerial = Math.max(stemSerial, Number(serial[1]))
+    }
+    return restored
+  }
+
+  function activateWorkspace(restored: Stem[]) {
+    const context = audio.current!
+    transport.current?.pause()
+    const clips = playbackClips(restored)
+    transport.current = new Transport(context, clips.map(stem => stem.buffer), clips.map(stem => stem.song.offset), meter.current!.input, clips.map(stem => stem.clip))
+    transport.current.setMix(clips)
+    stemsRef.current = restored
+    savedSignature.current = JSON.stringify(savedStems(restored))
+    setStems(restored)
+    receiveLibrarySongs(librarySongsRef.current)
+    refresh()
+  }
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const response = await fetch('/api/workspaces', { headers: { 'X-Stem-Request': '1' } })
+        if (!response.ok) throw new Error(await response.text())
+        const store = await response.json() as WorkspaceStore
+        if (!store.workspaces.length) {
+          const initial = { id: crypto.randomUUID(), name: 'Untitled workspace', stems: [] }
+          store.workspaces.push(initial); store.active = initial.id
+          await persistWorkspace(store)
+        }
+        const active = store.workspaces.find(item => item.id === store.active)
+        if (!active) throw new Error('Active workspace not found')
+        workspaceStore.current = store; setWorkspaceList(store.workspaces); setWorkspaceId(store.active)
+        workspaceReady.current = true
+        try {
+          if (active.stems.length) activateWorkspace(await decodeWorkspace(active))
+          workspaceDirty.current = false; setWorkspaceStatus('Saved')
+        } catch (error) { setWorkspaceRecovery('Could not open this workspace: ' + String(error)) }
+      } catch (error) { setWorkspaceStatus('Workspace unavailable: ' + String(error)) }
+      finally { setWorkspaceBusy(false) }
+    })()
+  }, [])
+
+  useEffect(() => {
+    const target = window as Window & { saveWorkspaceBeforeClose?: () => Promise<boolean> }
+    target.saveWorkspaceBeforeClose = async () => {
+      if (!workspaceReady.current || workspaceBusyRef.current || processingRef.current || libraryAdding.current || addingFiles.current || matchingSongs.current.size) return false
+      workspaceBusyRef.current = true; setWorkspaceBusy(true)
+      let saved = false
+      try {
+        try { await workspaceQueue.current } catch { return false }
+        saved = !workspaceHasChanges(stemsRef.current) || await saveWorkspace()
+        return saved
+      } finally { if (!saved) { workspaceBusyRef.current = false; setWorkspaceBusy(false) } }
+    }
+    return () => { delete target.saveWorkspaceBeforeClose }
+  }, [])
+
+  useEffect(() => {
+    if (!workspaceReady.current) return
+    const dirty = workspaceHasChanges(stems)
+    workspaceDirty.current = dirty
+    setWorkspaceStatus(workspaceSaveError.current || (dirty ? 'Unsaved changes' : 'Saved'))
+  }, [stems])
+  useEffect(() => {
+    const timer = window.setInterval(() => { if (workspaceDirty.current && !workspaceBusyRef.current) void saveWorkspace() }, 10000)
+    const beforeUnload = (event: BeforeUnloadEvent) => { if (processingRef.current || libraryAdding.current || workspaceHasChanges(stemsRef.current)) { event.preventDefault(); event.returnValue = '' } }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => { window.clearInterval(timer); window.removeEventListener('beforeunload', beforeUnload) }
+  }, [])
+
+  async function switchWorkspace(id: string) {
+    if (workspaceBusyRef.current || processingRef.current || libraryAdding.current || addingFiles.current || matchingSongs.current.size) { setWorkspaceStatus('Wait for audio processing to finish before switching workspaces.'); return }
+    workspaceBusyRef.current = true; setWorkspaceBusy(true)
+    try {
+      await workspaceQueue.current
+      if (workspaceHasChanges(stemsRef.current) && !await saveWorkspace()) return
+      const store = workspaceStore.current
+      const selected = store.workspaces.find(item => item.id === id)
+      if (!selected) return
+      const restored = await decodeWorkspace(selected)
+      const next = { ...store, active: id }
+      await persistWorkspace(next)
+      activateWorkspace(restored)
+      setWorkspaceRecovery('')
+      workspaceStore.current = next; setWorkspaceId(id); workspaceDirty.current = false; setWorkspaceStatus('Saved')
+    } catch (error) { const message = 'Could not open workspace: ' + String(error); setWorkspaceStatus(message); if (workspaceRecovery) setWorkspaceRecovery(message) }
+    finally { workspaceBusyRef.current = false; setWorkspaceBusy(false) }
+  }
+
+  async function newWorkspace(copy: boolean, requestedName: string) {
+    if (workspaceBusyRef.current || processingRef.current || libraryAdding.current || addingFiles.current || matchingSongs.current.size) { setWorkspaceStatus('Wait for audio processing to finish before changing workspaces.'); return }
+    workspaceBusyRef.current = true; setWorkspaceBusy(true)
+    try {
+    await workspaceQueue.current
+    if (workspaceHasChanges(stemsRef.current) && !await saveWorkspace()) return
+    const name = requestedName.trim()
+    if (!name) return
+    const store = workspaceStore.current
+    if (store.workspaces.some(item => item.name.toLowerCase() === name.toLowerCase())) { setWorkspaceStatus('A workspace with that name already exists.'); return }
+    const current = store.workspaces.find(item => item.id === store.active)
+    const item: Workspace = { id: crypto.randomUUID(), name, stems: copy ? structuredClone(current?.stems ?? []) : [] }
+    const next = { ...store, active: item.id, workspaces: [...store.workspaces, item] }
+    try {
+      const empty = copy ? undefined : await decodeWorkspace(item)
+      await persistWorkspace(next)
+      if (empty) activateWorkspace(empty)
+      workspaceStore.current = next; setWorkspaceList(next.workspaces); setWorkspaceId(item.id); workspaceDirty.current = false; setWorkspaceStatus('Saved')
+      setWorkspaceNameMode(undefined)
+    } catch (error) { setWorkspaceStatus('Could not create workspace: ' + String(error)) }
+    } finally { workspaceBusyRef.current = false; setWorkspaceBusy(false) }
+  }
 
   function refresh() {
     setPosition(transport.current?.position ?? 0)
@@ -574,7 +809,8 @@ function App() {
   }
 
   async function add(files: File[], sourceName?: string, library?: { songId: string, stemIds: string[], kinds: (string | undefined)[], analysis?: SongAnalysis }) {
-    if (!files.length || loading) return
+    if (!files.length || loading || addingFiles.current || workspaceBusyRef.current) return
+    addingFiles.current = true
     setError('')
     playbackRequest.current++
     transport.current?.pause()
@@ -606,6 +842,7 @@ function App() {
           added.push({
             id: 'stem-' + (++stemSerial), name: file.name, buffer, originalBuffer: buffer, song,
             librarySongId: library?.songId, libraryStemId: library?.stemIds[fileIndex],
+            sourceFile: library ? undefined : file,
             sound: library?.kinds[fileIndex] ?? soundOf(file.name, [...stemsRef.current, ...added]),
             volume: 1, muted: false, solo: false,
           })
@@ -636,6 +873,7 @@ function App() {
     } catch {
       setError('Audio unavailable. Check your playback device and try again.')
     } finally {
+      addingFiles.current = false
       setLoading('')
     }
   }
@@ -719,7 +957,13 @@ function App() {
     }
   }
 
-  return <main className={playing ? 'playing' : ''} onDragOver={e => e.preventDefault()} onDrop={e => {
+  if (!workspaceBusy && workspaceRecovery) return <main><p role="alert">{workspaceRecovery}</p>
+    <p>The saved workspace has not been changed. Restore the missing audio or choose another workspace.</p>
+    <label>Open another workspace <select aria-label="Choose another workspace" value={workspaceId} onChange={event => void switchWorkspace(event.target.value)}>
+      {workspaceList.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+    </select></label><button onClick={() => window.location.reload()}>Retry</button></main>
+  if (!workspaceBusy && !workspaceId) return <main><p role="alert">{workspaceStatus}</p><button onClick={() => window.location.reload()}>Retry</button></main>
+  return <main inert={workspaceBusy} className={playing ? 'playing' : ''} onDragOver={e => e.preventDefault()} onDrop={e => {
     e.preventDefault()
     if (!separating) importIndividual(Array.from(e.dataTransfer.files))
   }}>
@@ -763,6 +1007,23 @@ function App() {
         <Plus size={19} /> Add stems
       </button>
     </header>
+    <section className="workspace-toolbar" aria-label="Workspace">
+      <label>Workspace <select disabled={!!loading || separating} aria-label="Choose workspace" value={workspaceId} onChange={event => { const requested = event.target.value; event.target.value = workspaceId; void switchWorkspace(requested) }}>
+        {workspaceList.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></label>
+      <button disabled={!workspaceId || !!loading || separating} onClick={() => void saveWorkspace()}>Save workspace</button>
+      <button disabled={!workspaceId || !!loading || separating} onClick={() => { setWorkspaceName('Workspace copy'); setWorkspaceNameMode('copy') }}>Save as</button>
+      <button disabled={!workspaceId || !!loading || separating} onClick={() => { setWorkspaceName('Untitled workspace'); setWorkspaceNameMode('new') }}>New workspace</button>
+      {stems.some(stem => !stem.libraryStemId) && <button disabled={!!loading || separating} onClick={() => void importTimelineFiles()}>Import timeline files to library</button>}
+      <span aria-live="polite">{workspaceStatus}</span>
+    </section>
+    {workspaceNameMode && <dialog ref={node => { if (node && !node.open) node.showModal() }} aria-label={workspaceNameMode === 'copy' ? 'Save workspace as' : 'New workspace'} onCancel={() => setWorkspaceNameMode(undefined)}>
+      <form onSubmit={event => { event.preventDefault(); void newWorkspace(workspaceNameMode === 'copy', workspaceName) }}>
+        <h2>{workspaceNameMode === 'copy' ? 'Save workspace as' : 'New workspace'}</h2>
+        <label>Workspace name<input aria-label="Workspace name" required maxLength={255} value={workspaceName} onChange={event => setWorkspaceName(event.target.value)} /></label>
+        <footer><button type="button" onClick={() => setWorkspaceNameMode(undefined)}>Cancel</button><button type="submit">Save</button></footer>
+      </form>
+    </dialog>}
     <Separation busy={separating || !!loading} setBusy={setSeparating} onSaved={() => setLibraryRevision(value => value + 1)} />
     <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} onSongs={receiveLibrarySongs} retry={libraryRetry} />
     <section className="transport" aria-label="Playback">

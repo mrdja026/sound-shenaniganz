@@ -5,6 +5,7 @@ import { separation } from '../server/separation'
 import { analysis } from '../server/analysis'
 import { transform } from '../server/transform'
 import { createLibrary } from '../server/library'
+import { createWorkspaces } from '../server/workspaces'
 export { stopProcessors } from '../server/python'
 
 const routes = new Map([
@@ -19,6 +20,7 @@ const types: Record<string, string> = {
 export function startServer(root: string, libraryRoot: string) {
   const base = resolve(root)
   routes.set('/api/library', createLibrary(libraryRoot))
+  routes.set('/api/workspaces', createWorkspaces(libraryRoot))
   const server = createServer(async (req, res) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname
     for (const [prefix, handler] of routes) {

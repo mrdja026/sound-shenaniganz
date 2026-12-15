@@ -273,7 +273,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
             if (existing) index.songs.splice(index.songs.indexOf(existing), 1, song)
             else index.songs.push(song)
             await writeIndex(index)
-            return { name: song.name, saved: session.saved.map(item => item.file.name), failed }
+            return { name: song.name, songId: song.id, imported: session.saved.map(item => ({ original: item.file.name, id: song.stems.find(stem => stem.name === item.name)!.id })), saved: session.saved.map(item => item.file.name), failed }
           })
           await cleanupImport(id).catch(error => console.error('Import cleanup failed', error))
           res.setHeader('Content-Type', 'application/json')

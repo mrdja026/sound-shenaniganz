@@ -10,6 +10,33 @@ async function openWindow() {
   const window = new BrowserWindow({ width: 1440, height: 900, minWidth: 800, minHeight: 600,
     show: process.env.SHENANIGANZ_DESKTOP_TEST !== '1',
     webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true } })
+  let closing = false
+  let closingPending = false
+  let discardApproved = false
+  window.on('close', event => {
+    if (closing) return
+    event.preventDefault()
+    if (closingPending) return
+    closingPending = true
+    void (async () => {
+      let saved = false
+      try { saved = await window.webContents.executeJavaScript('window.saveWorkspaceBeforeClose ? window.saveWorkspaceBeforeClose() : false') } catch {}
+      if (!saved) {
+        const choice = dialog.showMessageBoxSync(window, { type: 'warning', buttons: ['Stay', 'Leave'], defaultId: 0, cancelId: 0,
+          title: 'Unsaved workspace', message: 'The workspace could not be saved. Leave anyway?' })
+        if (choice !== 1) { closingPending = false; return }
+        discardApproved = true
+      }
+      closing = true
+      window.close()
+    })()
+  })
+  window.webContents.on('will-prevent-unload', event => {
+    if (discardApproved) { event.preventDefault(); return }
+    const choice = dialog.showMessageBoxSync(window, { type: 'warning', buttons: ['Stay', 'Leave'],
+      defaultId: 0, cancelId: 0, title: 'Unsaved workspace', message: 'Your workspace has unsaved changes. Leave anyway?' })
+    if (choice === 1) event.preventDefault()
+  })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event, url) => {
     if (new URL(url).origin !== origin) event.preventDefault()
@@ -45,4 +72,4 @@ app.whenReady().then(async () => {
 }).catch(error => { dialog.showErrorBox('Could not start Sound Shenaniganz', String(error)); app.quit() })
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-app.on('before-quit', () => { stopProcessors(); server?.close() })
+app.on('will-quit', () => { stopProcessors(); server?.close() })
