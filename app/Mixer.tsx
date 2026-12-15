@@ -4,6 +4,7 @@ import type { KeyInfo, SongAnalysis } from './analysis'
 import { nudgeOffset, referenceBeatGrid, snapOffsetToGrid } from './beats'
 import { level, type ClipRange, type Mix } from './transport'
 import { Waveform } from './Waveform'
+import { clipsOverlap, effectiveClip, sourceClips, tempoRatio } from './clipMapping'
 
 const colors = ['#ff855f', '#7ad9bb', '#ac97fa', '#f9ce81', '#91bdf3', '#f398b7']
 const sounds = ['Vocals', 'Drums', 'Bass', 'Guitar', 'Piano', 'Other']
@@ -142,7 +143,7 @@ function ClipEditor({ stem, clip, save, split, duplicate, remove, close }: {
     <form onSubmit={event => {
       event.preventDefault()
       const next = { start: Number(start), sourceStart: Number(sourceStart), sourceEnd: Number(sourceEnd) }
-      if (!Object.values(next).every(Number.isFinite) || next.start < 0 || next.sourceStart < 0 || next.sourceEnd <= next.sourceStart || next.sourceEnd > stem.buffer.duration || !save(next)) {
+      if (!Object.values(next).every(Number.isFinite) || next.start < 0 || next.sourceStart < 0 || next.sourceEnd <= next.sourceStart || next.sourceEnd > stem.originalBuffer.duration || !save(next)) {
         setError('Choose a valid source range and a timeline position that does not overlap another clip.'); return
       }
       close()
@@ -177,7 +178,6 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
   const latestStems = useRef(stems)
   latestStems.current = stems
   const reference = songs[0]
-  const matchingActive = songs.some(song => song.tempoMatch?.status === 'applied' || song.tempoMatch?.status === 'processing' || song.keyMatch?.status === 'applied' || song.keyMatch?.status === 'processing')
   const grid = reference ? referenceBeatGrid(reference) : null
   function moveSong(song: Song, offset: number) {
     const nextOffset = Math.max(0, Math.round(offset * 1000) / 1000)
@@ -215,17 +215,22 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
       const drag = clipDrag!
       const delta = (event.clientX - drag.x) / drag.width * duration
       const original = drag.clip
+      const stem = stems[drag.stem]
+      const ratio = tempoRatio(stem)
+      const mapped = effectiveClip(original, ratio, stem.buffer.sampleRate)
+      const length = mapped.sourceEnd - mapped.sourceStart
       const others = drag.clips.filter((_, i) => i !== drag.index)
-      const previousEnd = Math.max(0, ...others.filter(item => item.start + item.sourceEnd - item.sourceStart <= original.start + 1e-8).map(item => item.start + item.sourceEnd - item.sourceStart))
-      const nextStart = Math.min(Infinity, ...others.filter(item => item.start >= original.start + original.sourceEnd - original.sourceStart - 1e-8).map(item => item.start))
+      const end = (item: ClipRange) => { const clip = effectiveClip(item, ratio, stem.buffer.sampleRate); return item.start + clip.sourceEnd - clip.sourceStart }
+      const previousEnd = Math.max(0, ...others.filter(item => end(item) <= original.start + 1e-8).map(end))
+      const nextStart = Math.min(Infinity, ...others.filter(item => item.start >= original.start + length - 1e-8).map(item => item.start))
       if (drag.mode === 'move') {
-        next = { ...original, start: Math.max(previousEnd, Math.min(nextStart - (original.sourceEnd - original.sourceStart), original.start + delta)) }
+        next = { ...original, start: Math.max(previousEnd, Math.min(nextStart - length, original.start + delta)) }
       } else if (drag.mode === 'left') {
-        const shift = Math.max(previousEnd - original.start, -original.sourceStart, Math.min(original.sourceEnd - original.sourceStart - 0.001, delta))
-        next = { ...original, start: original.start + shift, sourceStart: original.sourceStart + shift }
+        const shift = Math.max(previousEnd - original.start, -original.sourceStart / ratio, Math.min((original.sourceEnd - original.sourceStart - 0.001) / ratio, delta))
+        next = { ...original, start: original.start + shift, sourceStart: original.sourceStart + shift * ratio }
       } else {
-        const shift = Math.max(original.sourceStart - original.sourceEnd + 0.001, Math.min(stems[drag.stem].buffer.duration - original.sourceEnd, nextStart - (original.start + original.sourceEnd - original.sourceStart), delta))
-        next = { ...original, sourceEnd: original.sourceEnd + shift }
+        const shift = Math.max((original.sourceStart - original.sourceEnd + 0.001) / ratio, Math.min((stem.originalBuffer.duration - original.sourceEnd) / ratio, nextStart - (original.start + length), delta))
+        next = { ...original, sourceEnd: original.sourceEnd + shift * ratio }
       }
       setClipPreview(next)
     }
@@ -234,10 +239,14 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
       const latest = latestStems.current
       const originalStem = stems[drag.stem]
       const stem = latest.find(item => item.id === originalStem.id)
-      const currentClips = stem?.clips ?? (stem ? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.buffer.duration }] : [])
-      const matching = latest.some(item => item.song.tempoMatch?.status === 'applied' || item.song.tempoMatch?.status === 'processing' || item.song.keyMatch?.status === 'applied' || item.song.keyMatch?.status === 'processing')
-      if (next !== drag.clip && stem && !matching && JSON.stringify(currentClips) === JSON.stringify(drag.clips))
-        update(latest.map(item => item.id === stem.id ? { ...item, clips: currentClips.map((clip, n) => n === drag.index ? next : clip) } : item))
+      const currentClips = stem ? sourceClips(stem) : []
+      const matching = stem?.song.tempoMatch?.status === 'processing' || stem?.song.keyMatch?.status === 'processing'
+      const nextClips = currentClips.map((clip, n) => n === drag.index ? next : clip)
+      const sameMatch = stem && stem.buffer === originalStem.buffer &&
+        JSON.stringify(stem.song.tempoMatch) === JSON.stringify(originalStem.song.tempoMatch) &&
+        JSON.stringify(stem.song.keyMatch) === JSON.stringify(originalStem.song.keyMatch)
+      if (next !== drag.clip && stem && !matching && sameMatch && JSON.stringify(currentClips) === JSON.stringify(drag.clips) && !clipsOverlap({ ...stem, clips: nextClips }, tempoRatio(stem)))
+        update(latest.map(item => item.id === stem.id ? { ...item, clips: nextClips } : item))
       else if (next !== drag.clip) setClipNotice('The passage changed while you were dragging. Please try again.')
       setClipDrag(null)
       setClipPreview(null)
@@ -321,20 +330,21 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
         <small key={i}>{clock(i * duration / 8)}</small>)}</div>
       {rows.map(({ stem, index }) => <div className="row" key={index}
         style={{ color: stem.song.color, opacity: level(stem, soloing) ? 1 : 0.22 }}>
-        {(stem.clips ?? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.buffer.duration }]).map((clip, clipIndex) => {
-          const shown = clipDrag?.stem === index && clipDrag.index === clipIndex && clipPreview ? clipPreview : clip
+        {sourceClips(stem).map((clip, clipIndex) => {
+          const shown = effectiveClip(clipDrag?.stem === index && clipDrag.index === clipIndex && clipPreview ? clipPreview : clip, tempoRatio(stem), stem.buffer.sampleRate)
+          const matchingActive = stem.song.tempoMatch?.status === 'processing' || stem.song.keyMatch?.status === 'processing'
           return <div key={clipIndex} style={{ position: 'absolute', left: 100 * shown.start / duration + '%', width: 100 * (shown.sourceEnd - shown.sourceStart) / duration + '%', height: '100%' }}>
           <Waveform buffer={stem.buffer} name={stem.name} sourceStart={shown.sourceStart} sourceEnd={shown.sourceEnd} duration={shown.sourceEnd - shown.sourceStart} />
-          {(['left', 'move', 'right'] as const).map(mode => <button key={mode} type="button" disabled={loading} className={'clip-handle ' + mode} aria-label={(mode === 'move' ? 'Move ' : mode === 'left' ? 'Trim start ' : 'Trim end ') + stem.name} title={matchingActive ? 'Revert matching before editing passages' : 'Drag to ' + mode} onPointerDown={event => {
+          {(['left', 'move', 'right'] as const).map(mode => <button key={mode} type="button" disabled={loading} className={'clip-handle ' + mode} aria-label={(mode === 'move' ? 'Move ' : mode === 'left' ? 'Trim start ' : 'Trim end ') + stem.name} title={matchingActive ? 'Wait for matching to finish' : 'Drag to ' + mode} onPointerDown={event => {
             event.preventDefault()
-            if (matchingActive) { setClipNotice('Revert tempo and key matching before editing passages.'); return }
+            if (matchingActive) { setClipNotice('Wait for matching to finish before editing this passage.'); return }
             const row = event.currentTarget.closest('.row')!
             setClipDrag({ stem: index, index: clipIndex, mode, x: event.clientX, width: row.getBoundingClientRect().width, clip, clips: stem.clips ?? [clip] })
           }}>{mode === 'move' ? '↔' : '▏'}</button>)}
           <button type="button" disabled={loading} className="clip-edit" aria-label={'Edit passage ' + stem.name} onClick={() => {
-            if (matchingActive) { setClipNotice('Revert tempo and key matching before editing passages.'); return }
+            if (matchingActive) { setClipNotice('Wait for matching to finish before editing this passage.'); return }
             setClipEditing({ stem: index, clip: clipIndex })
-          }} title={matchingActive ? 'Revert matching before editing passages' : 'Edit passage'}>Edit</button>
+          }} title={matchingActive ? 'Wait for matching to finish' : 'Edit passage'}>Edit</button>
         </div>})}
       </div>)}
       <div className="head" style={{ left: position * 100 / duration + '%' }} />
@@ -356,17 +366,17 @@ export function Mixer({ stems, songs, update, duration, position, seek, loading,
     {clipEditing && (() => {
       const { stem: index, clip: clipIndex } = clipEditing
       const stem = stems[index]
-      const clips = stem.clips ?? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.buffer.duration }]
+      const clips = sourceClips(stem)
       const clip = clips[clipIndex]
       if (!clip) return null
-      const matched = matchingActive
-      if (matched) return <dialog open aria-label={'Edit clip ' + stem.name}><p>Revert matching before editing this passage.</p><button onClick={() => setClipEditing(null)}>Close</button></dialog>
+      const matching = stem.song.tempoMatch?.status === 'processing' || stem.song.keyMatch?.status === 'processing'
+      if (matching) return <dialog open aria-label={'Edit clip ' + stem.name}><p>Wait for matching to finish before editing this passage.</p><button onClick={() => setClipEditing(null)}>Close</button></dialog>
       const replace = (next: ClipRange[]) => update(next.length ? stems.map((item, i) => i === index ? { ...item, clips: next } : item) : stems.filter((_, i) => i !== index))
       return <ClipEditor stem={stem} clip={clip} close={() => setClipEditing(null)} save={next => {
-        if (clips.some((other, i) => i !== clipIndex && next.start < other.start + other.sourceEnd - other.sourceStart && other.start < next.start + next.sourceEnd - next.sourceStart)) return false
+        if (clipsOverlap({ ...stem, clips: clips.map((item, i) => i === clipIndex ? next : item) }, tempoRatio(stem))) return false
         replace(clips.map((item, i) => i === clipIndex ? next : item)); return true
-      }} split={time => replace([...clips.slice(0, clipIndex), { ...clip, sourceEnd: time }, { ...clip, sourceStart: time, start: clip.start + time - clip.sourceStart }, ...clips.slice(clipIndex + 1)])}
-      duplicate={() => { const end = Math.max(...clips.map(item => item.start + item.sourceEnd - item.sourceStart)); replace([...clips, { ...clip, start: end }]) }}
+      }} split={time => { const first = effectiveClip({ ...clip, sourceEnd: time }, tempoRatio(stem), stem.buffer.sampleRate); replace([...clips.slice(0, clipIndex), { ...clip, sourceEnd: time }, { ...clip, sourceStart: time, start: clip.start + first.sourceEnd - first.sourceStart }, ...clips.slice(clipIndex + 1)]) }}
+      duplicate={() => { const end = Math.max(...clips.map(item => { const current = effectiveClip(item, tempoRatio(stem), stem.buffer.sampleRate); return item.start + current.sourceEnd - current.sourceStart })); replace([...clips, { ...clip, start: end }]) }}
       remove={() => replace(clips.filter((_, i) => i !== clipIndex))} />
     })()}
   </section>

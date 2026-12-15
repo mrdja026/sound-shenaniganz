@@ -80,6 +80,31 @@ test('playback and export agree for separated passages', async ({ page }) => {
   expect(differences).toBeLessThan(0.00001)
 })
 
+test('playback and export agree for a tempo-matched source passage', async ({ page }) => {
+  await page.goto('/')
+  const differences = await page.evaluate(async () => {
+    const transportUrl = '/transport.ts', exportUrl = '/export.ts', mappingUrl = '/clipMapping.ts'
+    const { Transport }: typeof import('../app/transport') = await import(transportUrl)
+    const { renderMix }: typeof import('../app/export') = await import(exportUrl)
+    const { effectiveClip }: typeof import('../app/clipMapping') = await import(mappingUrl)
+    const context = new OfflineAudioContext(2, 6400, 8000)
+    const buffer = context.createBuffer(1, 6400, 8000)
+    buffer.getChannelData(0).fill(0.4, 1600, 4800)
+    const clip = effectiveClip({ start: 0.1, sourceStart: 0.25, sourceEnd: 0.75 }, 1.25)
+    const mix = [{ clip, buffer, song: { offset: 0 }, volume: 0.7, muted: false, solo: false }]
+    const player = new Transport(context, [buffer], [0], context.destination, [clip])
+    player.setMix(mix); player.play()
+    const rendered = await context.startRendering()
+    const bytes = new DataView(await (await renderMix(mix, 8000)).arrayBuffer())
+    let max = 0
+    for (let i = 0; i < (bytes.byteLength - 44) / 8; i++) max = Math.max(max, Math.abs(rendered.getChannelData(0)[i] - bytes.getFloat32(44 + i * 8, true)))
+    return { max, first: rendered.getChannelData(0)[1600], after: rendered.getChannelData(0)[5000] }
+  })
+  expect(differences.max).toBeLessThan(0.00001)
+  expect(differences.first).toBeCloseTo(0.28)
+  expect(differences.after).toBe(0)
+})
+
 test('seeking into a clip fade resumes at the correct level', async ({ page }) => {
   await page.goto('/')
   const sample = await page.evaluate(async () => {
