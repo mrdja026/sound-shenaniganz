@@ -54,3 +54,6 @@ htmlcov/
 /test-results/
 /playwright-report/
 /desktop/server.cjs
+
+#Library assets
+/library
