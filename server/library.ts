@@ -416,7 +416,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
       if (req.url === '/' || req.url === '') {
         res.setHeader('Content-Type', 'application/json')
         return void res.end(JSON.stringify({ songs: index.songs.map(({ id, name, artist, duration, stems, unidentified, fingerprint, analysis, analysisError }) =>
-          ({ id, name, artist, duration, fingerprint, analysis, analysisError, stems: stems.map(({ id, name, kind }) => ({ id, name, kind })),
+          ({ id, name, artist, duration, fingerprint, analysis, analysisError, stems: stems.map(({ id, name, kind, contentHash }) => ({ id, name, kind, contentHash })),
             unidentified: (unidentified ?? []).map(({ id, name }) => ({ id, name })) })) }))
       }
       const match = /^\/stems\/([a-f0-9-]+)$/i.exec(req.url ?? '')
