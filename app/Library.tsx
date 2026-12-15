@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { LibraryImport } from './LibraryImport'
 import { effectiveBpm, effectiveKey, KEY_OPTIONS, keyByLabel, requestSongAnalysis, type SongAnalysis } from './analysis'
-import { saveLibraryCorrections } from './libraryCorrections'
 
 export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, stems: { id: string, name: string, kind?: string }[], unidentified?: { id: string, name: string }[] }
 
@@ -16,8 +15,9 @@ function BpmCorrection({ song, save }: { song: LibrarySong, save: (value: number
   }} />
 }
 
-export function Library({ add, busy, revision, onSongs, retry }: {
-  add: (song: LibrarySong, stems: LibrarySong['stems']) => Promise<void>, busy: boolean, revision: number, onSongs: (songs: LibrarySong[]) => void, retry?: { id: string, serial: number }
+export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
+  add: (song: LibrarySong, stems: LibrarySong['stems']) => Promise<void>, busy: boolean, revision: number, onSongs: (songs: LibrarySong[]) => void, retry?: { id: string, serial: number },
+  onCorrection: (id: string, change: Partial<SongAnalysis>) => Promise<void>
 }) {
   const [songs, setSongs] = useState<LibrarySong[]>([])
   const [query, setQuery] = useState('')
@@ -88,10 +88,7 @@ export function Library({ add, busy, revision, onSongs, retry }: {
   }, [songs, working])
   async function saveCorrection(song: LibrarySong, change: Partial<SongAnalysis>) {
     if (!song.analysis || !song.fingerprint || working === song.id) return
-    const body: Record<string, string | number | null> = {}
-    if ('manualBpm' in change) body.manualBpm = change.manualBpm ?? null
-    if ('manualKey' in change) body.manualKey = change.manualKey?.label ?? null
-    await saveLibraryCorrections(song.id, body)
+    await onCorrection(song.id, change)
     setSongs(items => items.map(item => item.id === song.id ? { ...item, analysis: { ...item.analysis!, ...change } } : item))
   }
   return <section className="library" aria-label="Library">

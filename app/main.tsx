@@ -17,7 +17,7 @@ import {
   type KeyInfo, type SongAnalysis,
 } from './analysis'
 import { expectedFrameCount, requestTransform } from './transform'
-import { alignOffsetForTempo } from './beats'
+import { clipsOverlap, effectiveClip, sourceClips, tempoRatio } from './clipMapping'
 import {
   effectiveReferenceKey, semitoneLabel, stemAffectedByKeyScope,
   type KeyMatchPlan,
@@ -29,7 +29,7 @@ const clock = (s: number) => digits(s / 60) + ':' + digits(s % 60)
 let stemSerial = 0
 
 function playbackClips(stems: Stem[]) {
-  return stems.flatMap<Stem & { clip?: ClipRange }>(stem => (stem.clips ?? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.buffer.duration }]).map(clip => ({ ...stem, clip })))
+  return stems.flatMap<Stem & { clip?: ClipRange }>(stem => sourceClips(stem).map(clip => ({ ...stem, clip: effectiveClip(clip, tempoRatio(stem), stem.buffer.sampleRate) })))
 }
 
 type SavedStem = Omit<Stem, 'buffer' | 'originalBuffer' | 'sourceFile'>
@@ -66,12 +66,15 @@ function App() {
   const [clipped, setClipped] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [activity, setActivity] = useState<string[]>([])
+  const [correctionFailures, setCorrectionFailures] = useState<Record<string, string>>({})
   const [analysisTick, setAnalysisTick] = useState(0)
   const stemsRef = useRef<Stem[]>([])
   const analysisBusy = useRef(false)
   const libraryAdding = useRef(false)
   const addingFiles = useRef(false)
   const librarySongsRef = useRef<LibrarySong[]>([])
+  const deferredLibrarySongs = useRef<LibrarySong[] | null>(null)
+  const pendingCorrections = useRef(new Map<string, { bpmChanged: boolean, keyChanged: boolean, generation: number, acknowledged: number, manualBpm?: number, manualKey?: KeyInfo }>())
   const matchingSongs = useRef(new Set<string>())
   const transformCache = useRef(new Map<string, AudioBuffer>())
   const workspaceStore = useRef<WorkspaceStore>({ version: 1, active: '', workspaces: [] })
@@ -231,7 +234,7 @@ function App() {
   useEffect(() => {
     const target = window as Window & { saveWorkspaceBeforeClose?: () => Promise<boolean> }
     target.saveWorkspaceBeforeClose = async () => {
-      if (!workspaceReady.current || workspaceBusyRef.current || processingRef.current || libraryAdding.current || addingFiles.current || matchingSongs.current.size) return false
+      if (!workspaceReady.current || workspaceBusyRef.current || processingRef.current || libraryAdding.current || addingFiles.current || matchingSongs.current.size || pendingCorrections.current.size) return false
       workspaceBusyRef.current = true; setWorkspaceBusy(true)
       let saved = false
       try {
@@ -251,7 +254,7 @@ function App() {
   }, [stems])
   useEffect(() => {
     const timer = window.setInterval(() => { if (workspaceDirty.current && !workspaceBusyRef.current) void saveWorkspace() }, 10000)
-    const beforeUnload = (event: BeforeUnloadEvent) => { if (processingRef.current || libraryAdding.current || workspaceHasChanges(stemsRef.current)) { event.preventDefault(); event.returnValue = '' } }
+    const beforeUnload = (event: BeforeUnloadEvent) => { if (processingRef.current || libraryAdding.current || pendingCorrections.current.size || workspaceHasChanges(stemsRef.current)) { event.preventDefault(); event.returnValue = '' } }
     window.addEventListener('beforeunload', beforeUnload)
     return () => { window.clearInterval(timer); window.removeEventListener('beforeunload', beforeUnload) }
   }, [])
@@ -314,8 +317,59 @@ function App() {
     return () => cancelAnimationFrame(frame)
   }, [playing])
 
-  function update(next: Stem[]) {
+  function prepareMembershipChange(current: Stem[], proposed: Stem[]): Stem[] | null {
+    const currentSongs = songsFromStems(current)
+    const proposedSongs = songsFromStems(proposed)
+    const oldReference = currentSongs[0], newReference = proposedSongs[0]
+    const unsafe = currentSongs.filter(song => song.tempoMatch?.status === 'applied' &&
+      proposed.filter(stem => stem.song.id === song.id).some(stem => clipsOverlap(stem, 1)))
+    const affected = songsFromStems(current).filter(song => {
+      if (song.tempoMatch?.status !== 'applied' && song.keyMatch?.status !== 'applied') return false
+      const before = current.filter(stem => stem.song.id === song.id)
+      const after = proposed.filter(stem => stem.song.id === song.id)
+      return songFingerprint(current, song) !== songFingerprint(proposed, song) ||
+        before.some(stem => after.find(item => item.id === stem.id)?.originalBuffer !== stem.originalBuffer)
+    })
+    const affectedIds = new Set(affected.map(song => song.id))
+    const originalIds = new Set(current.filter(stem => affectedIds.has(stem.song.id)).map(stem => stem.id))
+    if (proposed.some(stem => (affectedIds.has(stem.song.id) || originalIds.has(stem.id)) && clipsOverlap(stem, 1))) {
+      setError('Move or trim overlapping passages before changing the stems in this matched song.')
+      return null
+    }
+    const analysisChanged = (id: string | undefined) => {
+      const before = currentSongs.find(song => song.id === id), after = proposedSongs.find(song => song.id === id)
+      return !!before && (!after || JSON.stringify(before.analysis) !== JSON.stringify(after.analysis) ||
+        songFingerprint(current, before) !== songFingerprint(proposed, after) ||
+        current.filter(stem => stem.song.id === before.id).some(stem => proposed.find(item => item.id === stem.id)?.originalBuffer !== stem.originalBuffer))
+    }
+    if (unsafe.length && (oldReference?.id !== newReference?.id || unsafe.some(song =>
+      analysisChanged(song.id) || analysisChanged(oldReference?.id) || analysisChanged(song.keyMatch?.targetSongId) ||
+      analysisChanged(oldReference?.keyMatch?.targetSongId) || keySignature(oldReference?.keyMatch) !== keySignature(newReference?.keyMatch)))) {
+      setError('Move or trim overlapping passages before changing the analysis or reference song.')
+      return null
+    }
+    if (!affected.length) return proposed
+    const ids = new Set(affected.map(song => song.id))
+    const moved = new Set(current.filter(stem => ids.has(stem.song.id)).map(stem => stem.id))
+    const songs = new Map<string, Song>()
+    for (const song of affected) releaseCache(current.filter(stem => stem.song.id === song.id))
+    return proposed.map(stem => {
+      if (!ids.has(stem.song.id)) return moved.has(stem.id) ? { ...stem, buffer: stem.originalBuffer } : stem
+      let song = songs.get(stem.song.id)
+      if (!song) {
+        song = { ...stem.song,
+          tempoMatch: stem.song.tempoMatch?.status === 'applied' ? { ...stem.song.tempoMatch, status: 'stale' } : stem.song.tempoMatch,
+          keyMatch: stem.song.keyMatch?.status === 'applied' ? { ...stem.song.keyMatch, status: 'stale' } : stem.song.keyMatch }
+        songs.set(song.id, song)
+      }
+      return { ...stem, buffer: stem.originalBuffer, song }
+    })
+  }
+
+  function update(proposed: Stem[]) {
     const current = stemsRef.current
+    const next = prepareMembershipChange(current, proposed)
+    if (!next) return false
     const old = transport.current
     const changed = current.length !== next.length || current.some((stem, i) =>
       stem.buffer !== next[i]?.buffer || stem.song.offset !== next[i]?.song.offset || stem.clips !== next[i]?.clips)
@@ -338,6 +392,7 @@ function App() {
     }
     stemsRef.current = next
     setStems(next)
+    return true
   }
 
   function releaseCache(stemsToRelease: Stem[]) {
@@ -414,7 +469,13 @@ function App() {
     const owner = songsFromStems(current).find(song => song.id === songId)
     if (!owner) return
     const songStems = current.filter(stem => stem.song.id === songId)
+    const fingerprint = songFingerprint(current, owner)
     const nextSong = { ...owner, ...patch }
+    const ratio = nextSong.tempoMatch?.status === 'applied' ? nextSong.tempoMatch.ratio : 1
+    if (songStems.some(stem => clipsOverlap(stem, ratio))) {
+      setError('Reverting this match would make passages on the same stem overlap. Move or trim a passage first.')
+      return
+    }
     const applied = nextSong.tempoMatch?.status === 'applied' ||
       nextSong.keyMatch?.status === 'applied'
     if (!applied) {
@@ -435,9 +496,17 @@ function App() {
     refresh()
     try {
       const result = await processSong(context, nextSong, songStems)
-      const afterSong = songsFromStems(stemsRef.current).find(song => song.id === songId)
+      const latest = stemsRef.current
+      const afterSong = songsFromStems(latest).find(song => song.id === songId)
       if (!afterSong || tempoSignature(afterSong.tempoMatch) !== tempoSignature(owner.tempoMatch) ||
           keySignature(afterSong.keyMatch) !== keySignature(owner.keyMatch)) return
+      if (songFingerprint(latest, afterSong) !== fingerprint || songStems.some(stem => {
+        const after = latest.find(item => item.id === stem.id && item.song.id === songId)
+        return !after || after.originalBuffer !== stem.originalBuffer || JSON.stringify(sourceClips(after)) !== JSON.stringify(sourceClips(stem))
+      })) {
+        setError('The passages changed during processing. Please retry reverting the match.')
+        return
+      }
       commitSong(songId, patch, result.buffers, result.entries)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -492,19 +561,61 @@ function App() {
     const current = stemsRef.current
     let next = current
     for (const librarySong of librarySongs) {
+      const source = librarySong.analysis
+      let pending = pendingCorrections.current.get(librarySong.id)
+      if (pending && pending.acknowledged === pending.generation && source && (!pending.bpmChanged || source.manualBpm === pending.manualBpm) &&
+          (!pending.keyChanged || source.manualKey?.label === pending.manualKey?.label)) {
+        pendingCorrections.current.delete(librarySong.id)
+        pending = undefined
+      }
       const group = next.filter(stem => stem.librarySongId === librarySong.id)
       const song = group[0]?.song
       if (!song || !group.every(stem => stem.song.id === song.id) || !next.filter(stem => stem.song.id === song.id).every(stem => stem.librarySongId === librarySong.id)) continue
-      const source = librarySong.analysis
       const analysis: SongAnalysis | undefined = librarySong.analysisError
         ? { status: 'failed', fingerprint: songFingerprint(next, song), error: librarySong.analysisError }
-        : source && source.fingerprint === librarySong.fingerprint ? { ...source, fingerprint: songFingerprint(next, song) } : undefined
+        : source && source.fingerprint === librarySong.fingerprint ? { ...source, fingerprint: songFingerprint(next, song),
+          manualBpm: pending?.bpmChanged ? pending.manualBpm : source.manualBpm,
+          manualKey: pending?.keyChanged ? pending.manualKey : source.manualKey } : undefined
       if (JSON.stringify(song.analysis) === JSON.stringify(analysis)) continue
       const updated = { ...song, analysis }
       next = next.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem)
     }
-    if (next !== current) update(next)
+    if (next !== current && !update(next)) deferredLibrarySongs.current = librarySongs
+    else deferredLibrarySongs.current = null
   }, [])
+
+  useEffect(() => { if (deferredLibrarySongs.current) receiveLibrarySongs(deferredLibrarySongs.current) }, [stems, receiveLibrarySongs])
+
+  async function persistCorrection(id: string) {
+    const pending = pendingCorrections.current.get(id)
+    if (!pending) return
+    const generation = pending.generation
+    const patch: Record<string, string | number | null> = {}
+    if (pending.bpmChanged) patch.manualBpm = pending.manualBpm ?? null
+    if (pending.keyChanged) patch.manualKey = pending.manualKey?.label ?? null
+    return saveLibraryCorrections(id, patch).then(() => {
+      const latest = pendingCorrections.current.get(id)
+      if (latest && latest.generation === generation) {
+        latest.acknowledged = generation
+        setCorrectionFailures(current => { const next = { ...current }; delete next[id]; return next })
+      }
+      setLibraryRevision(value => value + 1)
+    }).catch(error => {
+      const message = error instanceof Error ? error.message : String(error)
+      if (pendingCorrections.current.get(id)?.generation === generation) setCorrectionFailures(current => ({ ...current, [id]: message }))
+      setActivity(log => [String(error), ...log])
+      throw error
+    })
+  }
+
+  function queueCorrection(id: string, change: Partial<SongAnalysis>) {
+    const pending = pendingCorrections.current.get(id) ?? { bpmChanged: false, keyChanged: false, generation: 0, acknowledged: 0 }
+    if ('manualBpm' in change) { pending.bpmChanged = true; pending.manualBpm = change.manualBpm }
+    if ('manualKey' in change) { pending.keyChanged = true; pending.manualKey = change.manualKey }
+    pending.generation++
+    pendingCorrections.current.set(id, pending)
+    return persistCorrection(id)
+  }
 
   function changeAnalysis(songId: string, change: (analysis: SongAnalysis) => SongAnalysis) {
     const current = stemsRef.current
@@ -512,7 +623,7 @@ function App() {
     if (!song?.analysis) return
     const changed = change(song.analysis)
     const updated = { ...song, analysis: changed }
-    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
+    if (!update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))) return
     const group = current.filter(stem => stem.song.id === songId)
     const libraryId = group[0]?.librarySongId
     if (libraryId && group.every(stem => stem.librarySongId === libraryId)) {
@@ -520,8 +631,10 @@ function App() {
       if (changed.manualBpm !== song.analysis.manualBpm) patch.manualBpm = changed.manualBpm ?? null
       if (changed.manualKey?.label !== song.analysis.manualKey?.label) patch.manualKey = changed.manualKey?.label ?? null
       if (Object.keys(patch).length) {
-        void saveLibraryCorrections(libraryId, patch).then(() => setLibraryRevision(value => value + 1))
-          .catch(error => setActivity(log => [String(error), ...log]))
+        const correction: Partial<SongAnalysis> = {}
+        if ('manualBpm' in patch) correction.manualBpm = changed.manualBpm
+        if ('manualKey' in patch) correction.manualKey = changed.manualKey
+        void queueCorrection(libraryId, correction).catch(() => {})
       }
     }
   }
@@ -602,6 +715,11 @@ function App() {
       const keyApplied = song.keyMatch?.status === 'applied'
       if (!tempoApplied && !keyApplied) continue
       if (tempoValid(song) && keyValid(song)) continue
+      const songStems = current.filter(stem => stem.song.id === song.id)
+      if (tempoApplied && songStems.some(stem => clipsOverlap(stem, 1))) {
+        setError('A match needs to be updated, but reverting it would overlap passages. Move or trim a passage first.')
+        continue
+      }
       const isReference = song.id === reference.id
       const nextSong = { ...song }
       if (tempoApplied) {
@@ -620,7 +738,6 @@ function App() {
       }
       if ('tempoMatch' in nextSong && nextSong.tempoMatch === undefined) delete nextSong.tempoMatch
       if ('keyMatch' in nextSong && nextSong.keyMatch === undefined) delete nextSong.keyMatch
-      const songStems = current.filter(stem => stem.song.id === song.id)
       for (const stem of songStems) restored.add(stem.id)
       releaseCache(songStems)
       updatedSongs.set(song.id, nextSong)
@@ -639,7 +756,6 @@ function App() {
 
   async function matchTempo(songId: string) {
     const current = stemsRef.current
-    if (current.some(stem => stem.clips)) { setError('Tempo matching is unavailable while the timeline contains edited passages.'); return }
     const songsList = songsFromStems(current)
     const reference = songsList[0]
     const song = songsList.find(item => item.id === songId)
@@ -654,10 +770,10 @@ function App() {
     const referenceFingerprint = songFingerprint(current, reference)
     const songStems = current.filter(stem => stem.song.id === song.id)
     if (!songStems.length) return
-    const alignedOffset = alignOffsetForTempo(song, reference, ratio) ?? song.offset
+    if (songStems.some(stem => clipsOverlap(stem, ratio))) { setError('Tempo matching would make passages on the same stem overlap. Move or trim a passage and try again.'); return }
     const processing: TempoMatch = {
       status: 'processing', targetBpm: referenceBpm, sourceBpm, ratio, fingerprint,
-      referenceId: reference.id, referenceFingerprint, previousOffset: song.offset,
+      referenceId: reference.id, referenceFingerprint,
     }
     matchingSongs.current.add(songId)
     playbackRequest.current++
@@ -667,7 +783,7 @@ function App() {
       ? { ...stem, song: { ...song, tempoMatch: processing } }
       : stem))
     try {
-      const applied: TempoMatch = { ...processing, status: 'applied', appliedOffset: alignedOffset }
+      const applied: TempoMatch = { ...processing, status: 'applied' }
       const result = await processSong(context, { ...song, tempoMatch: applied }, songStems)
       const latest = stemsRef.current
       const latestSongs = songsFromStems(latest)
@@ -681,7 +797,11 @@ function App() {
         latestSong.id === latestReference.id ||
         effectiveBpm(latestSong.analysis) !== sourceBpm ||
         songFingerprint(latest, latestSong) !== fingerprint ||
-        keySignature(latestSong.keyMatch) !== keySignature(song.keyMatch)
+        keySignature(latestSong.keyMatch) !== keySignature(song.keyMatch) ||
+        songStems.some(stem => {
+          const after = latest.find(item => item.id === stem.id)
+          return !after || JSON.stringify(sourceClips(after)) !== JSON.stringify(sourceClips(stem))
+        })
       if (changed) {
         const stale: TempoMatch = { ...processing, status: 'stale' }
         update(latest.map(stem => stem.song.id === songId
@@ -689,7 +809,7 @@ function App() {
           : stem))
         return
       }
-      commitSong(songId, { tempoMatch: applied, offset: alignedOffset },
+      commitSong(songId, { tempoMatch: applied },
         result.buffers, result.entries)
     } catch (error) {
       const latest = stemsRef.current
@@ -707,19 +827,24 @@ function App() {
   }
 
   async function revertTempoMatch(songId: string) {
+    await recomputeAfterRevert(songId, { tempoMatch: undefined })
+  }
+
+  function alignSong(songId: string, offset: number) {
     const current = stemsRef.current
     const song = songsFromStems(current).find(item => item.id === songId)
-    if (!song?.tempoMatch) return
-    const match = song.tempoMatch
-    const offset = match.previousOffset !== undefined &&
-      (match.appliedOffset === undefined || song.offset === match.appliedOffset)
-      ? match.previousOffset : song.offset
-    await recomputeAfterRevert(songId, { tempoMatch: undefined, offset })
+    if (!song || matchingSongs.current.has(songId)) return
+    const delta = offset - song.offset
+    if (current.some(stem => stem.song.id === songId && stem.clips?.some(clip => clip.start + delta < -1e-8))) {
+      setError('Beat alignment would move a passage before the start of the timeline.')
+      return
+    }
+    const updated = { ...song, offset }
+    update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated, clips: stem.clips?.map(clip => ({ ...clip, start: clip.start + delta })) } : stem))
   }
 
   async function applyKeyMatch(plan: KeyMatchPlan) {
     const current = stemsRef.current
-    if (current.some(stem => stem.clips)) { setError('Key matching is unavailable while the timeline contains edited passages.'); return }
     const songsList = songsFromStems(current)
     const reference = songsList[0]
     const owner = songsList.find(song => song.id === plan.ownerSongId)
@@ -765,7 +890,11 @@ function App() {
         songFingerprint(latest, latestOwner) !== fingerprint ||
         latestReference.id !== reference.id ||
         songFingerprint(latest, latestReference) !== referenceFingerprint ||
-        tempoSignature(latestOwner.tempoMatch) !== tempoSignature(owner.tempoMatch)
+        tempoSignature(latestOwner.tempoMatch) !== tempoSignature(owner.tempoMatch) ||
+        ownerStems.some(stem => {
+          const after = latest.find(item => item.id === stem.id)
+          return !after || JSON.stringify(sourceClips(after)) !== JSON.stringify(sourceClips(stem))
+        })
       if (!referenced) {
         const latestReferenceKey = effectiveReferenceKey(latestReference)
         changed = changed || latestOwner.id === latestReference.id ||
@@ -863,6 +992,9 @@ function App() {
           const updated = { ...song, analysis }
           next = next.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem)
         }
+        const prepared = prepareMembershipChange(stemsRef.current, next)
+        if (!prepared) return
+        next = prepared
         const clips = playbackClips(next)
         transport.current = new Transport(context, clips.map(stem => stem.buffer), clips.map(stem => stem.song.offset), meter.current.input, clips.map(stem => stem.clip))
         transport.current.setMix(clips)
@@ -1025,7 +1157,11 @@ function App() {
       </form>
     </dialog>}
     <Separation busy={separating || !!loading} setBusy={setSeparating} onSaved={() => setLibraryRevision(value => value + 1)} />
-    <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} onSongs={receiveLibrarySongs} retry={libraryRetry} />
+    <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} onSongs={receiveLibrarySongs} retry={libraryRetry} onCorrection={queueCorrection} />
+    {Object.entries(correctionFailures).map(([id, message]) => <p role="alert" key={id}>
+      Unsaved library correction for {librarySongsRef.current.find(song => song.id === id)?.name ?? 'song'}: {message}.{' '}
+      <button onClick={() => void persistCorrection(id).catch(() => {})}>Retry correction save</button>
+    </p>)}
     <section className="transport" aria-label="Playback">
       <button aria-label="Return to start" disabled={!duration || !!loading} onClick={() => seek(0)}>
         <SkipBack fill="currentColor" size={19} />
@@ -1066,7 +1202,7 @@ function App() {
     </button> : <>
       <AnalysisPanel songs={songs} stems={stems} onManualBpm={setManualBpm}
         onManualKey={setManualKey} onRetry={retryAnalysis}
-        onMatchTempo={matchTempo} onRevertTempo={revertTempoMatch}
+        onMatchTempo={matchTempo} onRevertTempo={revertTempoMatch} onAlign={alignSong}
         onApplyKeyMatch={applyKeyMatch} onRevertKeyMatch={revertKeyMatch} />
       <Mixer stems={stems} songs={songs} update={update} duration={duration} position={position} seek={seek}
         clock={clock} loading={!!loading || separating} saveWorkspace={() => void saveWorkspace()} saveDisabled={!workspaceId || !!loading || separating} workspaceStatus={workspaceStatus} />
