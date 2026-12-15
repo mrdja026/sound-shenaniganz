@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { FolderOpen, Pause, Play, SkipBack, Plus, Layers3 } from 'lucide-react'
 import '@fontsource-variable/space-grotesk'
@@ -8,6 +8,7 @@ import { Transport } from './transport'
 import { Mixer, newSong, soundOf, type KeyMatch, type Stem, type Song, type TempoMatch } from './Mixer'
 import { Separation } from './Separation'
 import { Library, type LibrarySong } from './Library'
+import { saveLibraryCorrections } from './libraryCorrections'
 import { Meter } from './meter'
 import { renderMix } from './export'
 import { AnalysisPanel } from './AnalysisPanel'
@@ -39,6 +40,7 @@ function App() {
   const [loading, setLoading] = useState('')
   const [separating, setSeparating] = useState(false)
   const [libraryRevision, setLibraryRevision] = useState(0)
+  const [libraryRetry, setLibraryRetry] = useState<{ id: string, serial: number }>()
   const [pendingFiles, setPendingFiles] = useState<File[]>([])
   const [importName, setImportName] = useState('')
   const [position, setPosition] = useState(0)
@@ -51,6 +53,7 @@ function App() {
   const stemsRef = useRef<Stem[]>([])
   const analysisBusy = useRef(false)
   const libraryAdding = useRef(false)
+  const librarySongsRef = useRef<LibrarySong[]>([])
   const matchingSongs = useRef(new Set<string>())
   const transformCache = useRef(new Map<string, AudioBuffer>())
   const duration = transport.current?.duration ?? 0
@@ -214,6 +217,7 @@ function App() {
     }
     for (const song of songMap.values()) {
       const fingerprint = songFingerprint(current, song)
+      if (current.filter(stem => stem.song.id === song.id).every(stem => stem.librarySongId && stem.librarySongId === current.find(item => item.song.id === song.id)?.librarySongId)) continue
       if (song.analysis?.fingerprint === fingerprint) continue
       analysisBusy.current = true
       const songStems = current.filter(stem => stem.song.id === song.id)
@@ -243,12 +247,43 @@ function App() {
     }
   }, [stems, analysisTick])
 
+  const receiveLibrarySongs = useCallback((librarySongs: LibrarySong[]) => {
+    librarySongsRef.current = librarySongs
+    const current = stemsRef.current
+    let next = current
+    for (const librarySong of librarySongs) {
+      const group = next.filter(stem => stem.librarySongId === librarySong.id)
+      const song = group[0]?.song
+      if (!song || !group.every(stem => stem.song.id === song.id) || !next.filter(stem => stem.song.id === song.id).every(stem => stem.librarySongId === librarySong.id)) continue
+      const source = librarySong.analysis
+      const analysis: SongAnalysis | undefined = librarySong.analysisError
+        ? { status: 'failed', fingerprint: songFingerprint(next, song), error: librarySong.analysisError }
+        : source && source.fingerprint === librarySong.fingerprint ? { ...source, fingerprint: songFingerprint(next, song) } : undefined
+      if (JSON.stringify(song.analysis) === JSON.stringify(analysis)) continue
+      const updated = { ...song, analysis }
+      next = next.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem)
+    }
+    if (next !== current) update(next)
+  }, [])
+
   function changeAnalysis(songId: string, change: (analysis: SongAnalysis) => SongAnalysis) {
     const current = stemsRef.current
     const song = current.find(stem => stem.song.id === songId)?.song
     if (!song?.analysis) return
-    const updated = { ...song, analysis: change(song.analysis) }
+    const changed = change(song.analysis)
+    const updated = { ...song, analysis: changed }
     update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
+    const group = current.filter(stem => stem.song.id === songId)
+    const libraryId = group[0]?.librarySongId
+    if (libraryId && group.every(stem => stem.librarySongId === libraryId)) {
+      const patch: Record<string, string | number | null> = {}
+      if (changed.manualBpm !== song.analysis.manualBpm) patch.manualBpm = changed.manualBpm ?? null
+      if (changed.manualKey?.label !== song.analysis.manualKey?.label) patch.manualKey = changed.manualKey?.label ?? null
+      if (Object.keys(patch).length) {
+        void saveLibraryCorrections(libraryId, patch).then(() => setLibraryRevision(value => value + 1))
+          .catch(error => setActivity(log => [String(error), ...log]))
+      }
+    }
   }
 
   function setManualBpm(songId: string, value: number | undefined) {
@@ -273,6 +308,12 @@ function App() {
     const current = stemsRef.current
     const song = current.find(stem => stem.song.id === songId)?.song
     if (!song) return
+    const group = current.filter(stem => stem.song.id === songId)
+    const libraryId = group[0]?.librarySongId
+    if (libraryId && group.every(stem => stem.librarySongId === libraryId)) {
+      setLibraryRetry(previous => ({ id: libraryId, serial: (previous?.serial ?? 0) + 1 }))
+      return
+    }
     const updated = { ...song, analysis: undefined }
     update(current.map(stem => stem.song.id === songId ? { ...stem, song: updated } : stem))
   }
@@ -525,7 +566,7 @@ function App() {
     await recomputeAfterRevert(songId, { keyMatch: undefined })
   }
 
-  async function add(files: File[], sourceName?: string, library?: { songId: string, stemIds: string[], kinds: (string | undefined)[] }) {
+  async function add(files: File[], sourceName?: string, library?: { songId: string, stemIds: string[], kinds: (string | undefined)[], analysis?: SongAnalysis }) {
     if (!files.length || loading) return
     setError('')
     playbackRequest.current++
@@ -567,7 +608,17 @@ function App() {
       }
       if (invalid.length) setError('Could not open as WAV: ' + invalid.join(', '))
       if (added.length) {
-        const next = [...stemsRef.current, ...added]
+        let next = [...stemsRef.current, ...added]
+        const latestLibrarySong = library && librarySongsRef.current.find(item => item.id === library.songId)
+        const sourceAnalysis = latestLibrarySong ? latestLibrarySong.analysis?.fingerprint === latestLibrarySong.fingerprint ? latestLibrarySong.analysis : undefined : library?.analysis
+        if (sourceAnalysis || latestLibrarySong?.analysisError) {
+          const song = added[0].song
+          const analysis: SongAnalysis = latestLibrarySong?.analysisError
+            ? { status: 'failed', error: latestLibrarySong.analysisError, fingerprint: songFingerprint(next, song) }
+            : { ...sourceAnalysis!, fingerprint: songFingerprint(next, song) }
+          const updated = { ...song, analysis }
+          next = next.map(stem => stem.song.id === song.id ? { ...stem, song: updated } : stem)
+        }
         transport.current = new Transport(context, next.map(stem => stem.buffer), next.map(stem => stem.song.offset), meter.current.input)
         transport.current.setMix(next)
         stemsRef.current = next
@@ -593,7 +644,7 @@ function App() {
         if (!response.ok) throw new Error('Could not open ' + stem.name)
         return new File([await response.blob()], stem.name, { type: 'audio/wav' })
       }))
-      await add(files, song.name, { songId: song.id, stemIds: missing.map(stem => stem.id), kinds: missing.map(stem => stem.kind) })
+      await add(files, song.name, { songId: song.id, stemIds: missing.map(stem => stem.id), kinds: missing.map(stem => stem.kind), analysis: song.analysis?.fingerprint === song.fingerprint ? song.analysis : undefined })
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error))
     } finally {
@@ -705,7 +756,7 @@ function App() {
       </button>
     </header>
     <Separation busy={separating || !!loading} setBusy={setSeparating} onSaved={() => setLibraryRevision(value => value + 1)} />
-    <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} />
+    <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} onSongs={receiveLibrarySongs} retry={libraryRetry} />
     <section className="transport" aria-label="Playback">
       <button aria-label="Return to start" disabled={!duration || !!loading} onClick={() => seek(0)}>
         <SkipBack fill="currentColor" size={19} />

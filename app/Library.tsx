@@ -1,10 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { LibraryImport } from './LibraryImport'
+import { effectiveBpm, effectiveKey, KEY_OPTIONS, keyByLabel, requestSongAnalysis, type SongAnalysis } from './analysis'
+import { saveLibraryCorrections } from './libraryCorrections'
 
-export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, stems: { id: string, name: string, kind?: string }[], unidentified?: { id: string, name: string }[] }
+export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, stems: { id: string, name: string, kind?: string }[], unidentified?: { id: string, name: string }[] }
 
-export function Library({ add, busy, revision }: {
-  add: (song: LibrarySong, stems: LibrarySong['stems']) => Promise<void>, busy: boolean, revision: number
+function BpmCorrection({ song, save }: { song: LibrarySong, save: (value: number | undefined) => void }) {
+  const current = song.analysis?.manualBpm
+  const [value, setValue] = useState(current === undefined ? '' : String(current))
+  useEffect(() => { setValue(current === undefined ? '' : String(current)) }, [current])
+  return <input aria-label={'Library BPM correction for ' + song.name} type="number" min="1" max="400" value={value} onChange={e => setValue(e.target.value)} onBlur={() => {
+    const number = Number(value)
+    const next = value && number > 0 && number <= 400 ? number : undefined
+    if (next !== current) save(next)
+  }} />
+}
+
+export function Library({ add, busy, revision, onSongs, retry }: {
+  add: (song: LibrarySong, stems: LibrarySong['stems']) => Promise<void>, busy: boolean, revision: number, onSongs: (songs: LibrarySong[]) => void, retry?: { id: string, serial: number }
 }) {
   const [songs, setSongs] = useState<LibrarySong[]>([])
   const [query, setQuery] = useState('')
@@ -15,12 +28,72 @@ export function Library({ add, busy, revision }: {
   const [artist, setArtist] = useState('')
   const [assignments, setAssignments] = useState<Record<string, string>>({})
   const [refresh, setRefresh] = useState(0)
+  const [working, setWorking] = useState<string>()
+  const running = useRef(false)
   useEffect(() => {
+    let active = true
     fetch('/api/library', { headers: { 'X-Stem-Request': '1' } }).then(async response => {
       if (!response.ok) throw new Error(await response.text())
       return response.json() as Promise<{ songs: LibrarySong[] }>
-    }).then(data => setSongs(data.songs)).catch(e => setError(e instanceof Error ? e.message : String(e)))
+    }).then(data => { if (active) setSongs(data.songs) }).catch(e => { if (active) setError(e instanceof Error ? e.message : String(e)) })
+    return () => { active = false }
   }, [revision, refresh])
+  useEffect(() => { onSongs(songs) }, [songs, onSongs])
+  useEffect(() => {
+    if (!retry) return
+    setRefresh(value => value + 1)
+    setSongs(items => items.map(item => item.id === retry.id && item.analysis ? { ...item, analysis: { ...item.analysis, fingerprint: '' } } : item))
+  }, [retry])
+  useEffect(() => {
+    if (running.current) return
+    const song = songs.find(item => item.fingerprint && (item.stems.length || item.unidentified?.length) &&
+      (!item.analysis || item.analysis.fingerprint !== item.fingerprint))
+    if (!song || !song.fingerprint) return
+    running.current = true
+    setWorking(song.id)
+    const fingerprint = song.fingerprint
+    void (async () => {
+      let context: AudioContext | undefined
+      let analysis: SongAnalysis
+      try {
+        context = new AudioContext()
+        const allStems = [...song.stems, ...(song.unidentified ?? []).map(stem => ({ ...stem, kind: 'Other' }))]
+        const stems = await Promise.all(allStems.map(async stem => {
+          const response = await fetch('/api/library/stems/' + encodeURIComponent(stem.id), { headers: { 'X-Stem-Request': '1' } })
+          if (!response.ok) throw new Error('Could not read ' + stem.name)
+          return { sound: stem.kind ?? stem.name.replace(/\.wav$/i, ''), buffer: await context!.decodeAudioData(await response.arrayBuffer()) }
+        }))
+        const result = await requestSongAnalysis(stems)
+        analysis = { status: 'ready', fingerprint, result, manualBpm: song.analysis?.manualBpm, manualKey: song.analysis?.manualKey }
+      } catch (error) {
+        analysis = { status: 'failed', fingerprint, error: error instanceof Error ? error.message : String(error), manualBpm: song.analysis?.manualBpm, manualKey: song.analysis?.manualKey }
+      } finally { await context?.close() }
+      const response = await fetch('/api/library/songs/' + song.id + '/analysis', {
+        method: 'PUT', headers: { 'X-Stem-Request': '1', 'Content-Type': 'application/json', 'X-Preserve-Corrections': '1' }, body: JSON.stringify(analysis),
+      })
+      if (response.status === 409) {
+        setSongs(items => items.map(item => item.id === song.id ? { ...item, analysis: { ...item.analysis, status: 'failed', fingerprint, error: 'Audio changed during analysis.' } } : item))
+        setRefresh(value => value + 1); return
+      }
+      if (!response.ok) throw new Error('Could not save analysis')
+      setSongs(items => items.map(item => item.id === song.id && item.fingerprint === fingerprint ? { ...item, analysis } : item))
+      setRefresh(value => value + 1)
+    })().catch(e => {
+      const message = e instanceof Error ? e.message : String(e)
+      setSongs(items => items.map(item => item.id === song.id && item.fingerprint === fingerprint ? { ...item, analysis: { ...item.analysis, status: 'failed', fingerprint, error: message } } : item))
+    }).finally(() => {
+      running.current = false
+      setWorking(undefined)
+    })
+  }, [songs, working])
+  async function saveCorrection(song: LibrarySong, change: Partial<SongAnalysis>) {
+    if (!song.analysis || !song.fingerprint || working === song.id) return
+    const body: Record<string, string | number | null> = {}
+    if ('manualBpm' in change) body.manualBpm = change.manualBpm ?? null
+    if ('manualKey' in change) body.manualKey = change.manualKey?.label ?? null
+    await saveLibraryCorrections(song.id, body)
+    setSongs(items => items.map(item => item.id === song.id ? { ...item, analysis: { ...item.analysis!, ...change } } : item))
+  }
   return <section className="library" aria-label="Library">
     <div className="library-heading"><h2>Library</h2>
       <input aria-label="Search library" placeholder="Search songs" value={query} onChange={e => setQuery(e.target.value)} />
@@ -31,6 +104,13 @@ export function Library({ add, busy, revision }: {
     {songs.filter(song => (song.name + ' ' + (song.artist ?? '')).toLowerCase().includes(query.toLowerCase())).map(song =>
       <details className="library-song" key={song.id}>
         <summary>{song.name}{song.artist ? ' — ' + song.artist : ''} <small>{song.stems.length} stems{song.duration ? ' · ' + Math.floor(song.duration / 60) + ':' + String(Math.floor(song.duration % 60)).padStart(2, '0') : ''}</small></summary>
+        {song.analysisError ? <p role="alert">Could not read song for analysis: {song.analysisError} <button onClick={() => setRefresh(value => value + 1)}>Retry</button></p> : working === song.id || (song.fingerprint && (!song.analysis || song.analysis.fingerprint !== song.fingerprint)) ? <p role="status">Analyzing…</p> : song.analysis?.status === 'failed' ? <p role="alert">Analysis failed: {song.analysis.error} <button onClick={() => setSongs(items => items.map(item => item.id === song.id ? { ...item, analysis: { ...item.analysis!, fingerprint: '' } } : item))}>Retry analysis</button></p> : song.analysis?.result && <div className="library-analysis">
+          <p>{effectiveBpm(song.analysis) === null ? 'BPM unknown' : effectiveBpm(song.analysis) + ' BPM'} · {effectiveKey(song.analysis)?.label ?? 'Key unknown'}</p>
+          <small>Tempo confidence {Math.round(song.analysis.result.bpmConfidence * 100)}% · Key confidence {Math.round(song.analysis.result.keyConfidence * 100)}%{song.analysis.result.tempoFallback ? ' · tempo estimated without drums' : ''}</small>
+          {!!song.unidentified?.length && <p>Unidentified stems were included as pitched audio; identify them for more reliable analysis.</p>}
+          <label>BPM correction <BpmCorrection song={song} save={value => void saveCorrection(song, { manualBpm: value }).catch(err => setError(String(err)))} /></label>
+          <label>Key correction <select aria-label={'Library key correction for ' + song.name} value={song.analysis.manualKey?.label ?? ''} onChange={e => void saveCorrection(song, { manualKey: keyByLabel(e.target.value) }).catch(err => setError(String(err)))}><option value="">Use detected</option>{KEY_OPTIONS.map(key => <option key={key.label}>{key.label}</option>)}</select></label>
+        </div>}
         {editing === song.id ? <form onSubmit={event => {
           event.preventDefault()
           void fetch('/api/library/songs/' + song.id, { method: 'PATCH', headers: { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: title, artist }) })

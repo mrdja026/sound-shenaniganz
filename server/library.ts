@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream, createWriteStream } from 'node:fs'
-import { copyFile, link, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile, realpath } from 'node:fs/promises'
+import { copyFile, link, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile, realpath, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -8,9 +8,11 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { Connect } from 'vite'
 import { separationJob } from './separation'
+import type { SongAnalysis } from '../app/analysis'
+import { keyByLabel } from '../app/analysis'
 
-type Stem = { id: string, name: string, path: string, kind?: string }
-type Song = { id: string, name: string, path: string, stems: Stem[], unidentified?: Stem[], artist?: string, duration?: number, sourceHash?: string, sourceName?: string }
+type Stem = { id: string, name: string, path: string, kind?: string, contentHash?: string, hashSignature?: string }
+type Song = { id: string, name: string, path: string, stems: Stem[], unidentified?: Stem[], artist?: string, duration?: number, sourceHash?: string, sourceName?: string, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string }
 type Index = { version: 1, songs: Song[] }
 type ImportFile = { path: string, name: string, kind: string, hash: string }
 type ImportSession = { name: string, dir: string, files: ImportFile[], folder?: string, saved: { file: ImportFile, name: string }[] }
@@ -41,7 +43,7 @@ async function requestJson(req: NodeJS.ReadableStream) {
   let data = ''
   for await (const part of req) {
     data += part.toString()
-    if (data.length > 16384) throw new Error('Request is too large.')
+    if (data.length > 1048576) throw new Error('Request is too large.')
   }
   return JSON.parse(data)
 }
@@ -62,6 +64,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
   let pending: Promise<unknown> = Promise.resolve()
   const saving = new Map<string, { folder: string, saved: string[] }>()
   const imports = new Map<string, ImportSession>()
+  const hashes = new Map<string, { signature: string, hash: string }>()
 
   async function cleanupImport(id: string) {
     const session = imports.get(id)
@@ -89,6 +92,25 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
     const hash = createHash('sha256')
     for await (const part of createReadStream(path)) hash.update(part)
     return hash.digest('hex')
+  }
+
+  async function stemHash(path: string, stem: Stem) {
+    const before = await stat(path)
+    const signature = [before.size, before.mtimeMs, before.ctimeMs, before.ino].join(':')
+    const cached = hashes.get(path)
+    if (cached?.signature === signature) return cached.hash
+    if (stem.hashSignature === signature && /^[a-f0-9]{64}$/.test(stem.contentHash ?? '')) {
+      hashes.set(path, { signature, hash: stem.contentHash! })
+      return stem.contentHash!
+    }
+    const hash = await hashFile(path)
+    const after = await stat(path)
+    const finalSignature = [after.size, after.mtimeMs, after.ctimeMs, after.ino].join(':')
+    if (signature !== finalSignature) throw new Error('A library stem changed while it was being read; please retry.')
+    hashes.set(path, { signature, hash })
+    stem.contentHash = hash
+    stem.hashSignature = signature
+    return hash
   }
 
   async function copyStem(source: string, target: string) {
@@ -131,7 +153,15 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
         if (previous || stemName.test(file.name)) stems.push(item)
         else unidentified.push(item)
       }
-      if (stems.length || unidentified.length) songs.push({ ...old, id: old?.id ?? randomUUID(), name: old?.name ?? entry.name, path: entry.name, stems, unidentified })
+      if (stems.length || unidentified.length) {
+        let fingerprint: string | undefined
+        let analysisError: string | undefined
+        try {
+          const parts = await Promise.all([...stems, ...unidentified].map(async stem => [stem.id, stem.kind ?? stem.name.toLowerCase(), await stemHash(join(base, stem.path), stem)].join(':')))
+          fingerprint = createHash('sha256').update(parts.sort().join('|')).digest('hex')
+        } catch (error) { analysisError = error instanceof Error ? error.message : 'Could not read song files' }
+        songs.push({ ...old, id: old?.id ?? randomUUID(), name: old?.name ?? entry.name, path: entry.name, stems, unidentified, fingerprint, analysisError })
+      }
     }
     const result: Index = { version: 1, songs }
     const stored: Index = { ...index, songs: [
@@ -309,6 +339,44 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
         res.setHeader('Content-Type', 'application/json')
         return void res.end(JSON.stringify(result))
       }
+      const analysisRoute = /^\/songs\/([a-f0-9-]+)\/analysis$/i.exec(req.url ?? '')
+      if (req.method === 'PUT' && analysisRoute) {
+        const input = await requestJson(req) as SongAnalysis
+        if (!input || !['ready', 'failed'].includes(input.status) || typeof input.fingerprint !== 'string') return void res.writeHead(400).end()
+        const status = await synchronized(async () => {
+          const current = await scan()
+          const visible = current.songs.find(song => song.id === analysisRoute[1])
+          if (!visible) return 404
+          if (visible.fingerprint !== input.fingerprint) return 409
+          const index: Index = JSON.parse(await readFile(indexPath, 'utf8'))
+          const song = index.songs.find(item => item.id === visible.id)!
+          if (input.status === 'failed' && song.analysis?.status === 'ready' && song.analysis.fingerprint === input.fingerprint) return 204
+          song.analysis = req.headers['x-preserve-corrections'] === '1'
+            ? { ...input, manualBpm: song.analysis?.manualBpm, manualKey: song.analysis?.manualKey }
+            : input
+          await writeIndex(index)
+          return 204
+        })
+        return void res.writeHead(status).end()
+      }
+      const correctionRoute = /^\/songs\/([a-f0-9-]+)\/corrections$/i.exec(req.url ?? '')
+      if (req.method === 'PATCH' && correctionRoute) {
+        const input = await requestJson(req)
+        if (!input || typeof input !== 'object' || Object.keys(input).some(key => key !== 'manualBpm' && key !== 'manualKey') ||
+          ('manualBpm' in input && input.manualBpm !== null && (typeof input.manualBpm !== 'number' || !Number.isFinite(input.manualBpm) || input.manualBpm <= 0 || input.manualBpm > 400)) ||
+          ('manualKey' in input && input.manualKey !== null && (typeof input.manualKey !== 'string' || !keyByLabel(input.manualKey)))) return void res.writeHead(400).end()
+        const found = await synchronized(async () => {
+          await scan()
+          const index: Index = JSON.parse(await readFile(indexPath, 'utf8'))
+          const song = index.songs.find(item => item.id === correctionRoute[1])
+          if (!song?.analysis) return false
+          if ('manualBpm' in input) song.analysis.manualBpm = input.manualBpm ?? undefined
+          if ('manualKey' in input) song.analysis.manualKey = input.manualKey === null ? undefined : keyByLabel(input.manualKey)
+          await writeIndex(index)
+          return true
+        })
+        return void res.writeHead(found ? 204 : 404).end()
+      }
       const edit = /^\/songs\/([a-f0-9-]+)$/i.exec(req.url ?? '')
       if (req.method === 'PATCH' && edit) {
         const input = await requestJson(req)
@@ -347,12 +415,12 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
       const index = await synchronized(scan)
       if (req.url === '/' || req.url === '') {
         res.setHeader('Content-Type', 'application/json')
-        return void res.end(JSON.stringify({ songs: index.songs.map(({ id, name, artist, duration, stems, unidentified }) =>
-          ({ id, name, artist, duration, stems: stems.map(({ id, name, kind }) => ({ id, name, kind })),
+        return void res.end(JSON.stringify({ songs: index.songs.map(({ id, name, artist, duration, stems, unidentified, fingerprint, analysis, analysisError }) =>
+          ({ id, name, artist, duration, fingerprint, analysis, analysisError, stems: stems.map(({ id, name, kind }) => ({ id, name, kind })),
             unidentified: (unidentified ?? []).map(({ id, name }) => ({ id, name })) })) }))
       }
       const match = /^\/stems\/([a-f0-9-]+)$/i.exec(req.url ?? '')
-      const stem = index.songs.flatMap(song => song.stems).find(item => item.id === match?.[1])
+      const stem = index.songs.flatMap(song => [...song.stems, ...(song.unidentified ?? [])]).find(item => item.id === match?.[1])
       if (!stem) return void res.writeHead(404).end()
       const path = resolve(base, stem.path)
       if (relative(base, path).startsWith('..') || dirname(path) === base || basename(path) !== stem.name)

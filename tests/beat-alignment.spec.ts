@@ -150,13 +150,14 @@ test('WAV export includes the beat-aligned offset of a matched song', async ({ p
   await expect(page.getByLabel('Offset Song 2')).toHaveText('0.10 s')
   await page.getByRole('button', { name: 'Export WAV' }).click()
   await expect(page.getByText('Saved mix.wav.')).toBeAttached({ timeout: 10000 })
-  const frames = await page.evaluate(async () => {
+  const exported = await page.evaluate(async () => {
     const root = await navigator.storage.getDirectory()
     const file = await (await root.getFileHandle('mix.wav')).getFile()
-    return (file.size - 44) / 8
+    const header = new DataView(await file.slice(0, 44).arrayBuffer())
+    return { frames: (file.size - 44) / 8, sampleRate: header.getUint32(24, true) }
   })
   const target = Number(new URLSearchParams(calls[0]).get('target_frames'))
-  expect(frames).toBe(target + Math.round(0.1 * 44100))
+  expect(exported.frames).toBe(target + Math.round(0.1 * exported.sampleRate))
 })
 
 test('offset entry and dragging snap to the beat grid, toggle off, and beat/bar nudges work', async ({ page }) => {

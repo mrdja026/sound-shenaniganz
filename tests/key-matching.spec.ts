@@ -349,11 +349,12 @@ test('tempo and key matches compose on effective audio and each reverts independ
     'Shifted whole song except Drums -3 st to C major')
   await expect(page.getByRole('slider', { name: 'Seek' })).toHaveAttribute('max', '8')
   expect(transformCalls).toHaveLength(5)
+  const sampleRate = await page.evaluate(async () => { const context = new AudioContext(); const rate = context.sampleRate; await context.close(); return rate })
   for (const query of transformCalls.slice(3)) {
     const params = new URLSearchParams(query)
     expect(params.get('stretch_ratio')).toBe('1.25')
     expect(params.get('semitones')).toBe('-3')
-    expect(params.get('target_frames')).toBe('352800')
+    expect(params.get('target_frames')).toBe(String(8 * sampleRate))
   }
   await page.getByRole('button', { name: 'Revert tempo match for Song 2' }).click()
   await expect(page.getByRole('button', { name: 'Match tempo for Song 2' })).toBeVisible()
