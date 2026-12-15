@@ -1,10 +1,16 @@
 const { _electron } = require('playwright')
 const path = require('node:path')
+const fs = require('node:fs/promises')
+const os = require('node:os')
 
 async function main() {
   const packaged = process.argv.includes('--packaged')
   const gpu = process.argv.includes('--gpu')
   const env = { ...process.env, SHENANIGANZ_DESKTOP_TEST: '1', SHENANIGANZ_DEVICE: gpu ? 'gpu' : 'cpu' }
+  const library = await fs.mkdtemp(path.join(os.tmpdir(), 'shenaniganz-desktop-test-'))
+  env.SHENANIGANZ_LIBRARY_TEST_ROOT = library
+  await fs.mkdir(path.join(library, 'Test song'))
+  await fs.writeFile(path.join(library, 'Test song', 'vocals.wav'), 'test audio')
   if (packaged) {
     delete env.PYTHONHOME
     delete env.PYTHONPATH
@@ -17,6 +23,9 @@ async function main() {
   try {
     const page = await desktop.firstWindow()
     await page.getByRole('button', { name: 'Separate song' }).waitFor()
+    await page.getByRole('region', { name: 'Library' }).getByText('Test song').waitFor()
+    const index = JSON.parse(await fs.readFile(path.join(library, 'library.json'), 'utf8'))
+    if (index.songs.length !== 1) throw new Error('Desktop library was not persisted')
     const pickers = await page.evaluate(() => [typeof window.showDirectoryPicker, typeof window.showSaveFilePicker])
     if (pickers.some(value => value !== 'function')) throw new Error('Desktop file pickers are unavailable: ' + pickers.join(', '))
     console.log('Desktop window opened; file picker APIs are available.')
@@ -46,6 +55,6 @@ async function main() {
       }
       console.log(`Packaged processor separated six stems on ${gpu ? 'CUDA' : 'CPU'} and handled analysis and transform requests.`)
     }
-  } finally { await desktop.close() }
+  } finally { await desktop.close(); await fs.rm(library, { recursive: true, force: true }) }
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

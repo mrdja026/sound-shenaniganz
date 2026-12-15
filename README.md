@@ -57,6 +57,8 @@ If setup fails, check [the validated model and hardware notes](docs/separation-m
 
 The first run downloads model weights and can take longer. Keep the app open while it processes. You can also import an existing WAV folder with **Add folder**, or add individual WAV files with **Add stems**.
 
+The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library remains available after restart while the timeline starts empty. For now, separating a new song still uses the output-folder flow above.
+
 ## Run tests and build
 
 ```powershell
