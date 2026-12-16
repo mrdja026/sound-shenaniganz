@@ -1,0 +1,550 @@
+import { expect, test, type Page } from '@playwright/test'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+const root = () => process.env.SHENANIGANZ_LIBRARY_TEST_ROOT!
+const made: string[] = []
+
+// 16-bit mono WAV at 44.1 kHz from a function of time.
+function audio(seconds: number, at: (time: number) => number) {
+  const count = Math.round(seconds * 44100), buffer = Buffer.alloc(44 + count * 2)
+  buffer.write('RIFF'); buffer.writeUInt32LE(buffer.length - 8, 4); buffer.write('WAVEfmt ', 8)
+  buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22); buffer.writeUInt32LE(44100, 24)
+  buffer.writeUInt32LE(88200, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34); buffer.write('data', 36); buffer.writeUInt32LE(count * 2, 40)
+  for (let i = 0; i < count; i++) buffer.writeInt16LE(Math.round(at(i / 44100) * 32000), 44 + i * 2)
+  return buffer
+}
+const tone = (hertz: number, size = 0.3) => (time: number) => Math.sin(2 * Math.PI * hertz * time) * size
+
+async function makeSong(name: string, seconds = 32, silentPiano = true) {
+  const folder = join(root(), name)
+  made.push(folder)
+  await mkdir(folder, { recursive: true })
+  for (const [stem, hertz] of Object.entries({ vocals: 440, drums: 100, bass: 60, guitar: 700, other: 900 }))
+    await writeFile(join(folder, stem + '.wav'), audio(seconds, tone(hertz)))
+  if (silentPiano) await writeFile(join(folder, 'piano.wav'), audio(seconds, () => 0))
+}
+const tempos: Record<string, { bpm: number, downbeat: number }> = {}
+async function open(page: Page) {
+  await page.route('**/api/studio/analyze/*', async route => {
+    const id = route.request().url().split('/').pop()!
+    const { songs } = await (await page.request.get('/api/library', { headers: { 'X-Stem-Request': '1' } })).json()
+    const { bpm, downbeat } = tempos[songs.find((song: { id: string }) => song.id === id).name] ?? { bpm: 120, downbeat: 0.5 }
+    await route.fulfill({ json: { bpm, bpmConfidence: 0.9, bpmAlternatives: [], key: { tonic: 'D', mode: 'minor', label: 'D minor', camelot: '7A', confidence: 0.8 }, keyConfidence: 0.8,
+      keyAlternatives: [], firstBeat: downbeat, downbeat, beats: [], beatConfidence: 0.9, tempoFallback: false } })
+  })
+  await page.goto('/studio.html')
+}
+async function ready(page: Page, ...names: string[]) {
+  await open(page)
+  for (const name of names) await expect(card(page, name)).toContainText(/BPM.*0:\d\d/)
+}
+const card = (page: Page, name: string) => page.locator('.song').filter({ hasText: name })
+const saved = async () => { const store = JSON.parse(await readFile(join(root(), '.studio', 'projects.json'), 'utf8')); return store.projects.find((item: { id: string }) => item.id === store.active) }
+const sections = async () => [...(await saved()).tracks[0].sections].sort((a: { start: number }, b: { start: number }) => a.start - b.start)
+const settled = (page: Page) => expect(page.locator('#saved')).toHaveText('Saved')
+// Width of one beat on screen, measured on the first section.
+async function beatWidth(page: Page) {
+  await settled(page)
+  const [first] = await sections()
+  return ((await page.locator('.songrow .clip').first().boundingBox())!.width + 1) / ((first.b - first.a) * (await saved()).bpm / 60)
+}
+async function seekBar(page: Page, bar: number) {
+  const ruler = (await page.locator('#rule').boundingBox())!
+  await page.mouse.click(ruler.x + (bar - 1) * 4 * await beatWidth(page) + 0.5, ruler.y + 10)
+}
+
+test.afterEach(async () => {
+  for (const folder of made.splice(0)) await rm(folder, { recursive: true, force: true })
+  await rm(join(root(), '.studio'), { recursive: true, force: true })
+  await rm(join(root(), 'library.json'), { force: true })
+})
+
+test('adds a song on a bar line, cuts it, changes what plays and keeps everything after a reload', async ({ page }) => {
+  await makeSong('Studio one')
+  await ready(page, 'Studio one')
+  await card(page, 'Studio one').getByRole('button', { name: 'Add to mix' }).click()
+  await expect(page.locator('#bpm')).toHaveText('120.0')
+  await settled(page)
+  // The downbeat is 0.5 s in, one beat at 120 BPM, so the song starts one beat before bar 2.
+  expect((await sections())[0].start).toBeCloseTo(3, 6)
+  await seekBar(page, 5)
+  await expect(page.locator('#pos b')).toHaveText('5.1')
+  await page.keyboard.press('s')
+  await settled(page)
+  let parts = await sections()
+  expect(parts).toHaveLength(2)
+  expect(parts[1].start).toBeCloseTo(16, 6)
+  expect(parts[1].a).toBeCloseTo(6.5, 6)
+  expect(parts[0].b).toBeCloseTo(6.5, 6)
+  // Only the selected part changes.
+  await page.locator('#mix .chips button', { hasText: 'Drums' }).click()
+  await expect(page.locator('.songrow .clip .cap').last()).toHaveText('Vocals + Bass + Guitar + Other')
+  await expect(page.locator('#mix .chips button', { hasText: 'Piano' })).toHaveCount(0)
+  await page.locator('.songrow .seg button', { hasText: 'Vocals' }).click()
+  await expect(page.locator('.songrow .clip .cap')).toHaveText(['Vocals', 'Vocals'])
+  await page.keyboard.press('Meta+z')
+  await page.keyboard.press('Meta+z')
+  await expect(page.locator('.songrow .clip .cap')).toHaveText(['All', 'All'])
+  await page.keyboard.press('Meta+Shift+z')
+  await settled(page)
+  await page.reload()
+  await expect(page.locator('.songrow .clip .cap')).toHaveText(['All', 'Vocals + Bass + Guitar + Other'])
+  parts = await sections()
+  expect(parts[1].on.drums).toBe(false)
+})
+
+test('moves by whole bars, trims, duplicates and deletes sections', async ({ page }) => {
+  await makeSong('Studio moves')
+  await ready(page, 'Studio moves')
+  await card(page, 'Studio moves').getByRole('button', { name: 'Add to mix' }).click()
+  await page.locator('#snap button', { hasText: 'Bar' }).click()
+  await seekBar(page, 5)
+  await page.keyboard.press('s')
+  await settled(page)
+  const right = page.locator('.songrow .clip').last(), box = (await right.boundingBox())!, beat = await beatWidth(page)
+  await page.mouse.move(box.x + 40, box.y + 30)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 40 + beat * 4.2, box.y + 30, { steps: 6 })
+  await page.mouse.up()
+  await settled(page)
+  expect((await sections())[1].start).toBeCloseTo(20, 6)
+  // Left edge back by one bar: the same music, only more of it.
+  const moved = (await page.locator('.songrow .clip').last().boundingBox())!, zoom = moved.width / ((await sections())[1].b - (await sections())[1].a) / 2
+  await page.mouse.move(moved.x + 3, moved.y + 30)
+  await page.mouse.down()
+  await page.mouse.move(moved.x + 3 - zoom * 4, moved.y + 30, { steps: 6 })
+  await page.mouse.up()
+  await settled(page)
+  const trimmed = (await sections())[1]
+  expect(trimmed.start).toBeCloseTo(16, 6)
+  expect(trimmed.a).toBeCloseTo(4.5, 6)
+  await page.keyboard.press('d')
+  await settled(page)
+  const three = await sections()
+  expect(three).toHaveLength(3)
+  expect(three[2].start % 4).toBeCloseTo(0, 6)
+  expect(three[2].start).toBeGreaterThanOrEqual(three[1].start + (three[1].b - three[1].a) * 2 - 1e-6)
+  await page.keyboard.press('Delete')
+  await settled(page)
+  expect(await sections()).toHaveLength(2)
+})
+
+test('moves smoothly, sticks near beats, moves freely with Cmd and in small steps', async ({ page }) => {
+  await makeSong('Studio fine')
+  await ready(page, 'Studio fine')
+  await card(page, 'Studio fine').getByRole('button', { name: 'Add to mix' }).click()
+  await expect(page.locator('#snap button.on')).toHaveText('Beat')
+  await page.keyboard.press('Meta+z')
+  await page.keyboard.press('Meta+Shift+z')
+  const start = async () => { await settled(page); return (await sections())[0].start }
+  const drag = async (beats: number, key?: string) => {
+    const beat = await beatWidth(page), box = (await page.locator('.songrow .clip').first().boundingBox())!
+    await page.mouse.move(box.x + 60, box.y + 40)
+    if (key) await page.keyboard.down(key)
+    await page.mouse.down()
+    await page.mouse.move(box.x + 60 + beats * beat, box.y + 40, { steps: 5 })
+    await page.mouse.up()
+    if (key) await page.keyboard.up(key)
+  }
+  expect(await start()).toBeCloseTo(3, 6)
+  await drag(5.2)
+  expect(await start()).toBeCloseTo(8, 6)
+  await drag(2.3, 'Meta')
+  const free = await start()
+  expect(Math.abs(free - 10.3)).toBeLessThan(0.1)
+  // Close to a beat again: the song's own beat lands exactly on the line.
+  await drag(0.75)
+  expect(await start()).toBeCloseTo(11, 6)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  expect(await start()).toBeCloseTo(11.04, 6)
+  // An offset set by ear survives a bigger move.
+  await drag(3.1)
+  expect(await start()).toBeCloseTo(14.04, 6)
+  await page.keyboard.press('Shift+ArrowLeft')
+  expect(await start()).toBeCloseTo(13.04, 6)
+  await page.getByRole('button', { name: '− 10 ms' }).click()
+  expect(await start()).toBeCloseTo(13.02, 6)
+  await page.keyboard.press('Meta+z')
+  expect(await start()).toBeCloseTo(13.04, 6)
+  // Holding the key is one undo step.
+  for (let i = 0; i < 10; i++) await page.keyboard.down('ArrowRight')
+  await page.keyboard.up('ArrowRight')
+  expect(await start()).toBeCloseTo(13.24, 6)
+  await page.keyboard.press('Meta+z')
+  expect(await start()).toBeCloseTo(13.04, 6)
+  // With no section selected the whole track moves together.
+  await seekBar(page, 7)
+  await page.keyboard.press('s')
+  await page.locator('.songrow .h b').click()
+  await page.keyboard.press('Shift+ArrowRight')
+  await settled(page)
+  const parts = await sections()
+  expect(parts[0].start).toBeCloseTo(14.04, 6)
+  expect(parts[1].start).toBeCloseTo(25, 6)
+  // The chosen snap is remembered.
+  await page.locator('#snap button', { hasText: 'Off' }).click()
+  await settled(page)
+  await page.reload()
+  await expect(page.locator('#snap button.on')).toHaveText('Off')
+})
+
+test('the rendered sound matches the sections, and a cut alone changes nothing', async ({ page }) => {
+  await makeSong('Studio sound', 8, false)
+  await ready(page, 'Studio sound')
+  const result = await page.evaluate(async () => {
+    const load = (path: string) => import(/* @vite-ignore */ path)
+    const { renderProject } = await load('/studio/engine.ts'), model = await load('/studio/model.ts')
+    const { songs } = await (await fetch('/api/library', { headers: { 'X-Stem-Request': '1' } })).json()
+    const song = songs.find((item: { name: string }) => item.name === 'Studio sound'), context = new OfflineAudioContext(2, 1, 44100)
+    const buffers = new Map<string, AudioBuffer>()
+    for (const stem of song.stems) buffers.set(stem.id, await context.decodeAudioData(await (await fetch('/api/library/stems/' + stem.id, { headers: { 'X-Stem-Request': '1' } })).arrayBuffer()))
+    const build = () => { const project = model.newProject('x'); model.addSong(project, { ...song, analysis: undefined }, 8, 0); project.bpm = 120; return project }
+    const render = async (project: unknown) => (await renderProject(project, () => song, (want: { id: string }) => ({ ratio: 1, buffer: buffers.get(want.id) }))).getChannelData(0)
+    const power = (data: Float32Array, hertz: number, from: number, to: number) => {
+      let re = 0, im = 0
+      const a = Math.round(from * 44100), b = Math.round(to * 44100)
+      for (let i = a; i < b; i++) { re += data[i] * Math.cos(2 * Math.PI * hertz * i / 44100); im += data[i] * Math.sin(2 * Math.PI * hertz * i / 44100) }
+      return 2 * Math.hypot(re, im) / (b - a)
+    }
+    const whole = await render(build())
+    const cutOnly = build(); model.splitAt(cutOnly, cutOnly.tracks[0], 8)
+    const cut = await render(cutOnly)
+    let difference = 0
+    for (let i = 0; i < whole.length; i++) difference = Math.max(difference, Math.abs(whole[i] - cut[i]))
+    const parts = build(), second = model.splitAt(parts, parts.tracks[0], 8)
+    parts.tracks[0].sections[0].on = { ...model.VOCALS }; second.on = { ...model.INSTRUMENTAL }
+    const mixed = await render(parts)
+    parts.tracks[0].muted = true
+    const muted = await render(parts)
+    const solo = build(); solo.tracks[0].stems.bass.solo = true; solo.tracks[0].stems.bass.volume = 0.5
+    const bass = await render(solo)
+    const late = build(); late.tracks[0].sections[0].start = 4
+    const shifted = await render(late)
+    let offset = 0
+    for (let i = 0; i < whole.length - 1000; i += 7) if (i > 1000) offset = Math.max(offset, Math.abs(whole[i] - shifted[i + 88200]))
+    return { difference, seconds: whole.length / 44100, vocalsFirst: power(mixed, 440, 1, 3), drumsFirst: power(mixed, 100, 1, 3), vocalsSecond: power(mixed, 440, 5, 7), drumsSecond: power(mixed, 100, 5, 7),
+      muted: muted.reduce((a: number, b: number) => Math.max(a, Math.abs(b)), 0), bass: power(bass, 60, 1, 3), vocalsInSolo: power(bass, 440, 1, 3), offset }
+  })
+  expect(result.seconds).toBeCloseTo(8, 3)
+  expect(result.difference).toBeLessThan(1e-4)
+  expect(result.vocalsFirst).toBeCloseTo(0.293, 2)
+  expect(result.drumsFirst).toBeLessThan(0.001)
+  expect(result.vocalsSecond).toBeLessThan(0.001)
+  expect(result.drumsSecond).toBeCloseTo(0.293, 2)
+  expect(result.muted).toBe(0)
+  expect(result.bass).toBeCloseTo(0.1465, 2)
+  expect(result.vocalsInSolo).toBeLessThan(0.001)
+  expect(result.offset).toBeLessThan(1e-4)
+})
+
+test('plays, follows the position, reacts while playing and pauses', async ({ page }) => {
+  await makeSong('Studio play')
+  await ready(page, 'Studio play')
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(String(error)))
+  await card(page, 'Studio play').getByRole('button', { name: 'Add to mix' }).click()
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible({ timeout: 10000 })
+  await page.waitForTimeout(2600)
+  const level = () => page.locator('#meter u').first().evaluate(element => 100 - parseFloat((element as HTMLElement).style.clipPath.split(' ')[1]))
+  expect(await level()).toBeGreaterThan(30)
+  await page.getByRole('button', { name: 'Mute Studio play' }).click()
+  await expect.poll(level, { timeout: 4000 }).toBeLessThan(5)
+  await page.getByRole('button', { name: 'Mute Studio play' }).click()
+  await page.locator('.songrow .seg button', { hasText: 'Instr.' }).click()
+  await expect.poll(level, { timeout: 4000 }).toBeGreaterThan(30)
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
+  const stopped = await page.locator('#pos b').textContent()
+  expect(Number(stopped!.split('.')[0])).toBeGreaterThan(1)
+  await page.waitForTimeout(400)
+  expect(await page.locator('#pos b').textContent()).toBe(stopped)
+  expect(errors).toEqual([])
+})
+
+test('shows what happens to each tempo and fixes a wrong one separately', async ({ page }) => {
+  tempos['Studio fast'] = { bpm: 124, downbeat: 0 }
+  await makeSong('Studio base')
+  await makeSong('Studio fast')
+  await ready(page, 'Studio base', 'Studio fast')
+  await card(page, 'Studio base').getByRole('button', { name: 'Add to mix' }).click()
+  await card(page, 'Studio fast').getByRole('button', { name: 'Add to mix' }).click()
+  await expect(page.locator('.songrow').nth(1)).toContainText('124.0 → 120.0')
+  await card(page, 'Studio fast').getByRole('button', { name: /More options/ }).click()
+  await page.locator('#pop').getByLabel('Real song BPM').fill('118')
+  await page.locator('#pop').getByRole('button', { name: 'Save BPM' }).click()
+  await expect(page.locator('.songrow').nth(1)).toContainText('118 BPM typed in, measured 124.0')
+  await expect(page.locator('#bpm')).toHaveText('120.0')
+  await card(page, 'Studio fast').getByRole('button', { name: /More options/ }).click()
+  await page.locator('#pop').getByRole('button', { name: /Use the measured tempo/ }).click()
+  await expect(page.locator('.songrow').nth(1)).toContainText('124.0 → 120.0')
+  await page.getByRole('button', { name: 'Sync Studio fast' }).click()
+  await expect(page.locator('.songrow').nth(1)).toContainText('124.0, not synced')
+})
+
+// A song with a click on every beat in the drums and a steady tone in the vocals.
+async function makeBeatSong(name: string, bpm: number, downbeat: number, hertz: number, seconds = 40) {
+  const folder = join(root(), name), period = 60 / bpm
+  made.push(folder)
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'drums.wav'), audio(seconds, time => {
+    const since = ((time - downbeat) % period + period) % period, index = Math.round((time - downbeat - since) / period)
+    return since < 0.03 ? Math.sin(2 * Math.PI * 1500 * since) * Math.exp(-since * 250) * (index % 4 ? 0.5 : 0.9) : 0
+  }))
+  await writeFile(join(folder, 'vocals.wav'), audio(seconds, tone(hertz)))
+  tempos[name] = { bpm, downbeat }
+}
+
+test('synced songs stay on the same beat to the end, and a key change leaves the drums alone', async ({ page }) => {
+  await makeBeatSong('Studio slow', 118, 0.4, 440)
+  await makeBeatSong('Studio quick', 124.07, 0.9, 440)
+  await ready(page, 'Studio slow', 'Studio quick')
+  const result = await page.evaluate(async () => {
+    const load = (path: string) => import(/* @vite-ignore */ path)
+    const engine = await load('/studio/engine.ts'), model = await load('/studio/model.ts'), api = await load('/studio/api.ts')
+    const songs = await api.loadLibrary(), find = (id: string) => songs.find((item: { id: string }) => item.id === id)
+    const slow = songs.find((item: { name: string }) => item.name === 'Studio slow'), quick = songs.find((item: { name: string }) => item.name === 'Studio quick')
+    const context = new OfflineAudioContext(2, 1, 44100), takes = new Map<string, { ratio: number, buffer: AudioBuffer }>()
+    const render = async (project: { tracks: { songId: string }[] }) => {
+      for (const track of project.tracks) for (const stem of ['vocals', 'drums']) {
+        const want = engine.wanted(project, track, find(track.songId), stem), key = JSON.stringify(want)
+        if (takes.has(key)) continue
+        const { bytes, gain } = await api.loadTake(want, new AbortController().signal, false), buffer = await context.decodeAudioData(bytes)
+        for (let c = 0; c < buffer.numberOfChannels; c++) { const data = buffer.getChannelData(c); for (let i = 0; i < data.length; i++) data[i] *= gain }
+        takes.set(key, { ratio: want.ratio, buffer })
+      }
+      return (await engine.renderProject(project, find, (want: unknown) => takes.get(JSON.stringify(want)))).getChannelData(0) as Float32Array
+    }
+    const clicks = (data: Float32Array) => {
+      const found: number[] = []
+      for (let i = 0; i < data.length; i++) if (Math.abs(data[i]) > 0.12) { found.push(i / 44.1); i += 8000 }
+      return found
+    }
+    const pitch = (data: Float32Array, from: number, to: number) => {
+      let best = 0, top = 0
+      for (let hertz = 300; hertz < 700; hertz += 0.5) {
+        let re = 0, im = 0
+        for (let i = from * 44100; i < to * 44100; i += 4) { re += data[i] * Math.cos(2 * Math.PI * hertz * i / 44100); im += data[i] * Math.sin(2 * Math.PI * hertz * i / 44100) }
+        if (Math.hypot(re, im) > top) { top = Math.hypot(re, im); best = hertz }
+      }
+      return best
+    }
+    const project = model.newProject('sync')
+    model.addSong(project, slow, slow.duration, 0)
+    const second = model.addSong(project, quick, quick.duration, 8)
+    const only = (index: number, stem: string) => { const copy = structuredClone(project); copy.tracks = [copy.tracks[index]]; for (const key of Object.keys(copy.tracks[0].stems)) copy.tracks[0].stems[key].muted = key !== stem; return render(copy) }
+    const a = clicks(await only(0, 'drums')), b = clicks(await only(1, 'drums'))
+    const errors = b.filter(time => time < a.at(-1)! + 5).map(time => Math.min(...a.map(other => Math.abs(other - time))))
+    const grid = b.map(time => { const beat = time / 1000 * 118 / 60; return Math.abs(beat - Math.round(beat)) * 60000 / 118 })
+    second.auto = false; second.semitones = 3
+    const shifted = pitch(await only(1, 'vocals'), 12, 14), drums = clicks(await only(1, 'drums'))
+    second.semitones = 0
+    const plain = pitch(await only(1, 'vocals'), 12, 14)
+    model.setMixTempo(project, 130)
+    const c = clicks(await only(0, 'drums')), gaps = c.slice(1).map((time, i) => time - c[i])
+    return { count: errors.length, all: errors.map(value => value.toFixed(2)).join(' '), worst: Math.max(...errors), grid: Math.max(...grid), shifted, plain, sameDrums: drums.length === b.length && drums.every((time, i) => Math.abs(time - b[i]) < 0.1), gap: gaps.reduce((x, y) => x + y, 0) / gaps.length }
+  })
+  expect(result.count, result.all).toBeGreaterThan(60)
+  expect(result.worst, result.all).toBeLessThan(2)
+  expect(result.grid).toBeLessThan(2)
+  expect(result.plain).toBeCloseTo(440, 0)
+  expect(Math.abs(result.shifted / 440 - 2 ** (3 / 12))).toBeLessThan(0.004)
+  expect(result.sameDrums).toBe(true)
+  expect(result.gap).toBeCloseTo(60000 / 130, 1)
+})
+
+test('the measured tempo ignores a lost beat and a break', async ({ page }) => {
+  await open(page)
+  const result = await page.evaluate(async () => {
+    const path = '/studio/model.ts', model = await import(/* @vite-ignore */ path)
+    const jitter = (i: number) => ((i * 7919) % 23 - 11) / 1000
+    const song = (id: string, beats: number[], bpm: number) => ({ id, name: id, stems: [], analysis: { status: 'ready', fingerprint: 'x', result: { bpm, beats, downbeat: beats[0], firstBeat: beats[0] } } })
+    const all = Array.from({ length: 370 }, (_, i) => 0.7 + i * 60 / 93.593 + jitter(i))
+    // The detector squeezed seven beats into six around the break, like in a real song.
+    const lost = all.filter((_, i) => i !== 265).map((beat, i) => i > 261 && i < 268 ? beat + (i - 264) * 0.02 : beat)
+    const broken = Array.from({ length: 300 }, (_, i) => 0.7 + i * 60 / 124 + jitter(i) + (i > 120 ? 0.21 : 0) + (i > 210 ? 0.19 : 0))
+    const uneven = song('uneven', broken, 124.3)
+    return { lost: model.songGrid(song('lost', lost, 93.29)), broken: model.songGrid(uneven), late: model.firstDownbeat(uneven, 80) }
+  })
+  expect(result.lost.bpm).toBeCloseTo(93.593, 1)
+  expect(result.lost.steady).toBe(true)
+  expect(result.broken.bpm).toBeCloseTo(124, 0)
+  expect(result.broken.steady).toBe(false)
+  const local = (result.late - 0.7 - 0.21) / (60 / 124)
+  expect(Math.abs(local - Math.round(local)) * 60 / 124).toBeLessThan(0.02)
+})
+
+test('SYNC, TEMPO, KEY and AUTO work from the screen and can be undone', async ({ page }) => {
+  await makeBeatSong('Studio slow', 118, 0.4, 440)
+  await makeBeatSong('Studio quick', 124, 0.9, 440)
+  await ready(page, 'Studio slow', 'Studio quick')
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(String(error)))
+  await expect(page.locator('#faster')).toBeDisabled()
+  await card(page, 'Studio slow').getByRole('button', { name: 'Add to mix' }).click()
+  await expect(page.locator('#key')).toHaveText('D min')
+  await expect(card(page, 'Studio quick')).toContainText('−4.8 %')
+  await card(page, 'Studio quick').getByRole('button', { name: 'Add to mix' }).click()
+  const second = page.locator('.songrow').nth(1), sync = page.getByRole('button', { name: 'Sync Studio quick' })
+  await expect(second).toContainText('124.0 → 118.0')
+  const track = async (index: number) => { await settled(page); return (await saved()).tracks[index] }
+  expect(((await track(1)).sections[0].start + 0.9 * 124 / 60) % 4).toBeCloseTo(0, 3)
+  // The playhead stays on its beat when the tempo changes.
+  await seekBar(page, 5)
+  await page.locator('#faster').click()
+  await expect(page.locator('#bpm')).toHaveText('119.0')
+  await expect(page.locator('#pos b')).toHaveText('5.1')
+  expect(((await track(1)).sections[0].start + 0.9 * 124 / 60) % 4).toBeCloseTo(0, 3)
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible({ timeout: 10000 })
+  await page.waitForTimeout(500)
+  await page.locator('#faster').click()
+  await page.waitForTimeout(1500)
+  const beat = async () => { const [bar, part] = (await page.locator('#pos b').textContent())!.split('.').map(Number); return (bar - 5) * 4 + part - 1 }
+  const before = await beat(), at = Date.now()
+  await page.waitForTimeout(2000)
+  expect(Math.abs((await beat() - before) / ((Date.now() - at) / 1000) * 60 - 120)).toBeLessThan(32)
+  await page.keyboard.press('Space')
+  await page.locator('#bpm').click()
+  await page.locator('#pop').getByRole('button', { name: /Same as Studio quick/ }).click()
+  await expect(page.locator('#bpm')).toHaveText('124.0')
+  await expect(second).toContainText('124.0 BPM')
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Meta+z')
+  await expect(page.locator('#bpm')).toHaveText('118.0')
+  // AUTO takes the smallest shift that fits, and choosing by hand turns it off.
+  await page.locator('#key').click()
+  await page.locator('#pop .keys button', { hasText: 'C# min' }).click()
+  await expect(page.locator('#key')).toHaveText('C# min')
+  await expect(page.locator('#mix .note')).toHaveText('D min → C# min, drums unchanged')
+  await expect(second).toContainText('key −1')
+  await page.getByRole('button', { name: 'Higher key' }).click()
+  await expect(page.locator('#mix .note')).toHaveText('Original key D min')
+  await expect(page.getByRole('button', { name: 'AUTO' })).toHaveAttribute('aria-pressed', 'false')
+  await page.getByRole('button', { name: 'AUTO' }).click()
+  await expect(second).toContainText('key −1')
+  await sync.click()
+  await expect(second).toContainText('not synced')
+  expect((await track(1)).sync).toBe(false)
+  await sync.click()
+  expect(((await track(1)).sections[0].start + 0.9 * 124 / 60) % 4).toBeCloseTo(0, 3)
+  await expect(second.locator('.tempo')).toHaveText('124.0 → 118.0, key −1', { timeout: 15000 })
+  // The name of a track selects it, so Delete removes it with all its sections.
+  await second.locator('.h b').click()
+  await page.keyboard.press('Delete')
+  await expect(page.locator('.songrow')).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test('every key has the right name and fits its neighbours', async ({ page }) => {
+  await open(page)
+  const result = await page.evaluate(async () => {
+    const path = '/studio/model.ts', model = await import(/* @vite-ignore */ path)
+    const named = (name: string) => model.KEYS.find((item: { name: string }) => item.name === name).key
+    const camelot = { 'C maj': '8B', 'C# maj': '3B', 'D maj': '10B', 'D# maj': '5B', 'E maj': '12B', 'F maj': '7B', 'F# maj': '2B', 'G maj': '9B', 'G# maj': '4B', 'A maj': '11B', 'A# maj': '6B', 'B maj': '1B',
+      'A min': '8A', 'A# min': '3A', 'B min': '10A', 'C min': '5A', 'C# min': '12A', 'D min': '7A', 'D# min': '2A', 'E min': '9A', 'F min': '4A', 'F# min': '11A', 'G min': '6A', 'G# min': '1A' }
+    const wrong = Object.entries(camelot).filter(([name, code]) => model.keyName(model.songKey({ id: name, stems: [], analysis: { result: { key: { camelot: code, mode: code.endsWith('B') ? 'major' : 'minor', label: name } } } })) !== name)
+    return { wrong, count: new Set(model.KEYS.map((item: { key: string }) => item.key)).size, up: model.keyName(model.shiftKey(named('F min'), 1)), relative: model.keysFit(named('A maj'), named('F# min')), far: model.keysFit(named('C maj'), named('C# maj')) }
+  })
+  expect(result).toEqual({ wrong: [], count: 24, up: 'F# min', relative: true, far: false })
+})
+
+test('a wrong song key is fixed in its menu and the mix follows it', async ({ page }) => {
+  await makeBeatSong('Studio riff', 94, 0, 440, 12)
+  await makeBeatSong('Studio voice', 104, 0, 440, 12)
+  await ready(page, 'Studio riff', 'Studio voice')
+  await card(page, 'Studio riff').getByRole('button', { name: 'Add to mix' }).click()
+  await card(page, 'Studio voice').getByRole('button', { name: 'Add to mix' }).click()
+  await expect(page.locator('#key')).toHaveText('D min')
+  const fix = async (song: string, choice: string) => {
+    await card(page, song).getByRole('button', { name: /More options/ }).click()
+    await page.getByRole('button', { name: /Fix the song key/ }).click()
+    await page.locator('#pop').getByRole('button', { name: choice }).click()
+  }
+  await fix('Studio riff', 'E min')
+  await expect(card(page, 'Studio riff')).toContainText('E min')
+  await expect(page.locator('#key')).toHaveText('E min')
+  await expect(page.locator('.songrow').nth(0).locator('.tempo')).toHaveText('94.0 BPM', { timeout: 15000 })
+  // D min is two steps from E min, and one semitone down (C# min) or up is not a neighbour, so two semitones up is the smallest fit.
+  await expect(page.locator('.songrow').nth(1).locator('.tempo')).toContainText('key +2', { timeout: 15000 })
+  // The second song did not set the key of the mix, so fixing it changes only its own shift.
+  await fix('Studio voice', 'F min')
+  await expect(page.locator('#key')).toHaveText('E min')
+  await expect(page.locator('.songrow').nth(1).locator('.tempo')).toContainText('key −1', { timeout: 15000 })
+  await page.reload()
+  await expect(card(page, 'Studio riff')).toContainText('E min')
+  await expect(page.locator('#key')).toHaveText('E min')
+  await fix('Studio riff', 'Use the measured key')
+  await expect(card(page, 'Studio riff')).toContainText('D min')
+})
+
+test('a song goes to the Trash with a warning, and its track leaves the mix', async ({ page }) => {
+  await makeBeatSong('Studio keep', 120, 0, 440, 12)
+  await makeBeatSong('Studio away', 120, 0, 440, 12)
+  await ready(page, 'Studio keep', 'Studio away')
+  await card(page, 'Studio keep').getByRole('button', { name: 'Add to mix' }).click()
+  await card(page, 'Studio away').getByRole('button', { name: 'Add to mix' }).click()
+  await card(page, 'Studio away').getByRole('button', { name: /More options/ }).click()
+  await page.getByRole('button', { name: 'Move to Trash…' }).click()
+  await expect(page.locator('#pop')).toContainText('Its tracks are removed from this mix')
+  await page.locator('#pop').getByRole('button', { name: 'Move to Trash', exact: true }).click()
+  await expect(card(page, 'Studio away')).toHaveCount(0)
+  await expect(page.locator('.songrow')).toHaveCount(1)
+  await expect(card(page, 'Studio keep')).toBeVisible()
+  expect((await readdir(join(root(), '.studio', 'trash'))).length).toBe(1)
+})
+
+test('a mix saved before SYNC existed opens unchanged', async ({ page }) => {
+  await makeBeatSong('Studio slow', 93.593, 0.4, 440)
+  await makeBeatSong('Studio quick', 103.565, 0.9, 440)
+  await ready(page, 'Studio slow', 'Studio quick')
+  await card(page, 'Studio slow').getByRole('button', { name: 'Add to mix' }).click()
+  await card(page, 'Studio quick').getByRole('button', { name: 'Add to mix' }).click()
+  await settled(page)
+  const path = join(root(), '.studio', 'projects.json'), store = JSON.parse(await readFile(path, 'utf8'))
+  store.projects[0].bpm = 93.6
+  delete store.projects[0].key
+  for (const track of store.projects[0].tracks) for (const key of ['sync', 'tempo', 'auto', 'semitones']) delete track[key]
+  store.projects[0].tracks[1].sections[0].start = 11.506
+  await writeFile(path, JSON.stringify(store))
+  await page.reload()
+  await expect(page.locator('.songrow').nth(1)).toContainText('103.6, not synced')
+  await settled(page)
+  const project = await saved()
+  expect(project.bpm).toBeCloseTo(93.593, 6)
+  expect(project.tracks[1].sections[0].start).toBe(11.506)
+  expect(project.tracks.map((track: { sync: boolean }) => track.sync)).toEqual([true, false])
+})
+
+test('projects can be created, switched and deleted without touching songs or old workspaces', async ({ page }) => {
+  await makeSong('Studio project')
+  await ready(page, 'Studio project')
+  await card(page, 'Studio project').getByRole('button', { name: 'Add to mix' }).click()
+  await settled(page)
+  await page.locator('#proj').click()
+  await page.getByRole('button', { name: 'New project' }).click()
+  await expect(page.locator('.songrow')).toHaveCount(0)
+  await settled(page)
+  await page.locator('#proj').click()
+  await page.locator('#pop').getByRole('button', { name: /My first mix/ }).click()
+  await expect(page.locator('.songrow')).toHaveCount(1)
+  await page.locator('#proj').click()
+  await page.getByRole('button', { name: 'Delete this project' }).click()
+  await page.locator('#pop').getByRole('button', { name: 'Delete project' }).click()
+  await expect(page.locator('#proj')).toContainText('New mix')
+  await settled(page)
+  await expect(card(page, 'Studio project')).toBeVisible()
+  expect(JSON.parse(await readFile(join(root(), '.studio', 'projects.json'), 'utf8')).projects).toHaveLength(1)
+})
+
+test('rejects damaged project data and unsupported files', async ({ page, request }) => {
+  await makeSong('Studio guard')
+  await ready(page, 'Studio guard')
+  const headers = { 'X-Stem-Request': '1' }
+  expect((await request.put('/api/studio/projects', { headers, data: { version: 1, active: 'x', projects: [] } })).status()).toBe(400)
+  expect((await request.get('/api/studio/projects')).status()).toBe(403)
+  expect((await request.get('/api/studio/peaks/00000000-0000-4000-8000-000000000000', { headers })).status()).toBe(404)
+  await page.getByLabel('Choose songs').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('x') })
+  await expect(page.locator('#toast')).toContainText('not a supported song file')
+})

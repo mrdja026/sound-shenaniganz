@@ -1,18 +1,19 @@
-const { app, BrowserWindow, dialog, session } = require('electron')
+const { app, BrowserWindow, dialog, session, shell } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { startServer, stopProcessors } = require('./server.cjs')
 
 let server
 let origin
+let quitting = false
 
 async function openWindow() {
-  const window = new BrowserWindow({ width: 1440, height: 900, minWidth: 800, minHeight: 600,
-    show: process.env.SHENANIGANZ_DESKTOP_TEST !== '1',
+  const window = new BrowserWindow({ width: 1440, height: 900, minWidth: 1100, minHeight: 640,
+    show: process.env.SHENANIGANZ_DESKTOP_TEST !== '1', backgroundColor: '#0b0b0c',
     webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true } })
   let closing = false
   let closingPending = false
-  let discardApproved = false
+  let unloadApproved = false
   window.on('close', event => {
     if (closing) return
     event.preventDefault()
@@ -21,18 +22,21 @@ async function openWindow() {
     void (async () => {
       let saved = false
       try { saved = await window.webContents.executeJavaScript('window.saveWorkspaceBeforeClose ? window.saveWorkspaceBeforeClose() : false') } catch {}
-      if (!saved) {
+      if (saved !== true) {
         const choice = dialog.showMessageBoxSync(window, { type: 'warning', buttons: ['Stay', 'Leave'], defaultId: 0, cancelId: 0,
-          title: 'Unsaved workspace', message: 'The workspace could not be saved. Leave anyway?' })
-        if (choice !== 1) { closingPending = false; return }
-        discardApproved = true
+          title: saved === 'busy' ? 'Song not finished' : 'Unsaved workspace',
+          message: saved === 'busy' ? 'A song is still being added. Leave anyway?' : 'The workspace could not be saved. Leave anyway?' })
+        if (choice !== 1) { closingPending = false; quitting = false; return }
       }
+      unloadApproved = true
       closing = true
-      window.close()
+      // Preventing the close event above also cancelled the quit, so request it again.
+      if (quitting) app.quit()
+      else window.close()
     })()
   })
   window.webContents.on('will-prevent-unload', event => {
-    if (discardApproved) { event.preventDefault(); return }
+    if (unloadApproved) { event.preventDefault(); return }
     const choice = dialog.showMessageBoxSync(window, { type: 'warning', buttons: ['Stay', 'Leave'],
       defaultId: 0, cancelId: 0, title: 'Unsaved workspace', message: 'Your workspace has unsaved changes. Leave anyway?' })
     if (choice === 1) event.preventDefault()
@@ -41,7 +45,8 @@ async function openWindow() {
   window.webContents.on('will-navigate', (event, url) => {
     if (new URL(url).origin !== origin) event.preventDefault()
   })
-  await window.loadURL(origin)
+  // The studio is the main screen. The original one stays available for its own tests.
+  await window.loadURL(origin + (process.env.SHENANIGANZ_CLASSIC === '1' ? '/' : '/studio.html'))
 }
 
 app.whenReady().then(async () => {
@@ -55,6 +60,7 @@ app.whenReady().then(async () => {
   fs.mkdirSync(modelDir, { recursive: true })
   if (!fs.existsSync(path.join(modelDir, modelName)) && fs.existsSync(modelSource))
     fs.copyFileSync(modelSource, path.join(modelDir, modelName))
+  process.env.SHENANIGANZ_STRETCH = path.join(app.isPackaged ? path.join(process.resourcesPath, 'stretch') : path.resolve('media/desktop-build/stretch'), 'shenaniganz-stretch')
   process.chdir(data)
   process.env.SHENANIGANZ_PROCESSOR = path.join(processorDir, process.platform === 'win32' ? 'processor.exe' : 'processor')
   process.env.NUMBA_CACHE_DIR = path.join(data, 'numba-cache')
@@ -62,7 +68,7 @@ app.whenReady().then(async () => {
   const libraryRoot = process.env.SHENANIGANZ_DESKTOP_TEST === '1' && process.env.SHENANIGANZ_LIBRARY_TEST_ROOT
     ? process.env.SHENANIGANZ_LIBRARY_TEST_ROOT : app.isPackaged
       ? path.join(app.getPath('documents'), 'Sound Shenaniganz', 'library') : path.join(app.getAppPath(), 'library')
-  const local = await startServer(path.join(app.getAppPath(), 'app', 'dist'), libraryRoot)
+  const local = await startServer(path.join(app.getAppPath(), 'app', 'dist'), libraryRoot, item => shell.trashItem(item))
   server = local.server
   origin = local.url
   session.defaultSession.setPermissionCheckHandler((_contents, permission, requestOrigin) => permission === 'fileSystem' && requestOrigin === origin)
@@ -71,5 +77,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) void openWindow() })
 }).catch(error => { dialog.showErrorBox('Could not start Sound Shenaniganz', String(error)); app.quit() })
 
+app.on('before-quit', () => { quitting = true })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('will-quit', () => { stopProcessors(); server?.close() })

@@ -1,5 +1,6 @@
 const endpoint = '/api/separate/'
 const headers = { 'X-Stem-Request': '1' }
+export const SONG_EXTENSIONS = ['mp3', 'wav', 'flac', 'm4a', 'aac', 'aif', 'aiff', 'ogg']
 
 export async function checkDuplicates(source: File) {
   const digest = await crypto.subtle.digest('SHA-256', await source.arrayBuffer())
@@ -33,7 +34,7 @@ export async function saveJob(job: PendingSave) {
 
 export async function separate(source: File, hash: string, progress: (message: string) => void) {
   const extension = source.name.split('.').pop()?.toLowerCase()
-  if (!extension || !['mp3', 'wav', 'flac'].includes(extension)) throw new Error('Choose an MP3, WAV or FLAC song.')
+  if (!extension || !SONG_EXTENSIONS.includes(extension)) throw new Error('Choose an MP3, WAV or FLAC song.')
   const response = await fetch(endpoint + extension, { method: 'POST', headers, body: source })
   if (!response.ok || !response.body) throw new Error(response.status === 409 ? 'Another song is being separated.' : 'Start the local app with npm run dev.')
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()

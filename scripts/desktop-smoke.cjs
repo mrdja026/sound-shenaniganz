@@ -6,7 +6,7 @@ const os = require('node:os')
 async function main() {
   const packaged = process.argv.includes('--packaged')
   const gpu = process.argv.includes('--gpu')
-  const env = { ...process.env, SHENANIGANZ_DESKTOP_TEST: '1', SHENANIGANZ_DEVICE: gpu ? 'gpu' : 'cpu' }
+  const env = { ...process.env, SHENANIGANZ_DESKTOP_TEST: '1', SHENANIGANZ_CLASSIC: '1', SHENANIGANZ_DEVICE: gpu ? 'gpu' : 'cpu' }
   const library = await fs.mkdtemp(path.join(os.tmpdir(), 'shenaniganz-desktop-test-'))
   env.SHENANIGANZ_LIBRARY_TEST_ROOT = library
   await fs.mkdir(path.join(library, 'Test song'))

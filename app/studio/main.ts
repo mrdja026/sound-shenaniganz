@@ -1,0 +1,914 @@
+import './studio.css'
+import { checkDuplicates, saveJob, SaveError, separate, SONG_EXTENSIONS, type PendingSave } from '../separate'
+import { analyzeSong, correctBpm, correctKey, loadLibrary, loadPeaks, loadProjects, loadTake, renameSong, saveProjects, trashSong, type Peaks, type Store } from './api'
+import { Engine } from './engine'
+import { addSong, ALL, audible, BAR, duplicateSection, findSection, fitSemitones, followKey, freeStart, INSTRUMENTAL, keyLabel, keyName, KEYS, keysFit, magnet, measuredKeys, measureGrid, MIN_BEATS, mixBpm, newId, newProject,
+  projectEnd, refreshTracks, sectionBeats, sectionEnd, semitones, setMixTempo, setSync, shift, shiftKey, songGrid, songKey, songSection, speed, splitAt, STEM_LABEL, stemOf, STEMS, tempoRatio,
+  toBeats, toSeconds, VOCALS, type Channel, type LibrarySong, type Project, type Section, type StemKey, type Stems, type Track } from './model'
+
+const COLORS = ['#3d9cff', '#ff9a2e', '#b18cff', '#3ecfb2', '#ff6fa3', '#d9c04a']
+const PEAK_RATE = 100
+const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector(selector) as T
+const within = <T extends HTMLElement = HTMLElement>(parent: Element, selector: string) => parent.querySelector(selector) as T
+const make = (html: string) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild as HTMLElement }
+const esc = (text: string) => text.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!))
+const message = (error: unknown) => error instanceof Error ? error.message : String(error)
+const PLAY = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 1.5v13l11-6.5z"/></svg>'
+const PAUSE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 2h3.6v12H3zM9.4 2H13v12H9.4z"/></svg>'
+
+$('#app').innerHTML = `
+ <header id="top">
+  <button id="proj" title="Projects: new, open, duplicate, rename"></button><span class="saved" id="saved" role="status"></span>
+  <button class="ico" id="undo" title="Undo (Cmd+Z)" aria-label="Undo"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3 3 6l3 3M3.4 6H10a3.5 3.5 0 0 1 0 7H7"/></svg></button>
+  <button class="ico" id="redo" title="Redo (Shift+Cmd+Z)" aria-label="Redo"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m10 3 3 3-3 3M12.6 6H6a3.5 3.5 0 0 0 0 7h3"/></svg></button>
+  <span class="sp"></span>
+  <button class="ico" id="home" title="Back to start" aria-label="Back to start"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M1 1h2v12H1zM13 1v12L4 7z"/></svg></button>
+  <button id="play" title="Play / pause (Space)" aria-label="Play">${PLAY}</button>
+  <div id="pos" class="num" title="Bar and beat, time / length"><b></b><span></span></div>
+  <div class="box" title="Tempo of the whole mix. Every song with SYNC on follows it. Shift-click − or + for small steps."><label>TEMPO</label><button id="slower" aria-label="Slower">−</button><button class="val num" id="bpm" aria-label="Tempo of the mix"></button><button id="faster" aria-label="Faster">+</button></div>
+  <div class="box" title="Key of the whole mix. Songs with AUTO on shift to fit it."><label>KEY</label><button class="val" id="key" aria-label="Key of the mix"></button></div>
+  <span class="sp"></span>
+  <div id="meter" title="Output level"><i><u></u></i><i><u></u></i><span>Output</span></div>
+ </header>
+ <aside id="side" class="card">
+  <button id="drop"><span>Drop a song here</span><small>or click. MP3, WAV, FLAC, M4A</small></button><input type="file" id="file" aria-label="Choose songs" multiple hidden>
+  <input id="q" placeholder="Search songs or artists" aria-label="Search">
+  <div id="list"></div>
+ </aside>
+ <main id="tl" class="card">
+  <div id="tools">
+   <button id="cut" title="Split the song at the red line (S)">Split</button><button id="dup" title="Duplicate the selected section (D)">Duplicate</button><button id="del" title="Delete the selected section, or the whole track when you click its name (Delete)">Delete</button>
+   <span class="lab">Snap to</span><span class="seg" id="snap" title="A song sticks to bars or beats when it comes close. Hold Cmd while dragging to move it freely."><button data-v="4">Bar</button><button data-v="1">Beat</button><button data-v="0">Off</button></span>
+   <span class="sp"></span><button id="fit" title="Show the whole mix">Fit mix</button><span class="lab">Zoom</span><input id="zoom" type="range" min="0" max="100" step="0.1" aria-label="Zoom">
+  </div>
+  <div id="rule"><canvas></canvas></div>
+  <div id="rows"></div>
+ </main>
+ <section id="mix" class="card" aria-label="Selection"></section>`
+document.body.append(make('<div id="pop"></div>'), make('<div id="toast" role="status"></div>'), make('<div id="over">Drop to add songs</div>'))
+
+/* ---------- state ---------- */
+type Job = { id: string, file?: File, name: string, status: string, progress: number, error?: string, pending?: PendingSave }
+type Wave = { data: Partial<Record<StemKey, Peaks>>, top: number, empty: Set<StemKey>, ready: boolean }
+let library: LibrarySong[] = []
+let store: Store = { version: 1, active: '', projects: [] }
+let project: Project = newProject('My first mix')
+let undo: string[] = [], redo: string[] = []
+const jobs: Job[] = []
+const analyzing = new Map<string, string>()
+const waves = new Map<string, Wave>()
+const view = { zoom: 2, x: 0, width: 0, snap: 1, beat: 0, section: null as string | null, row: '', query: '', showEmpty: false, fit: true }
+const song = (id: string) => library.find(item => item.id === id)
+const engine = new Engine(song, loadTake)
+engine.onLoad = () => drawStatus()
+engine.onError = text => toast(text)
+
+const colorOf = (track: Track) => COLORS[track.color % COLORS.length]
+const trackOf = (row = view.row) => project.tracks.find(track => track.id === row.split('/')[0])
+const length = (id: string) => song(id)?.duration ?? 0
+const isSame = (a: Stems, b: Stems, id: string) => STEMS.every(stem => !hasSound(id, stem) || a[stem] === b[stem])
+// A tempo that was typed in and is far from the measured one is the usual reason why songs drift apart.
+const doubtful = (item: LibrarySong | undefined) => {
+  const typed = item?.analysis?.manualBpm, found = measureGrid(item)?.bpm
+  if (!typed || !found) return null
+  return [0.5, 1, 2].every(times => Math.abs(typed / found / times - 1) > 0.015) ? { typed, found } : null
+}
+const hasSound = (id: string, stem: StemKey) => !!stemOf(song(id), stem) && !waves.get(id)?.empty.has(stem)
+const time = (beats: number) => { const s = Math.max(0, toSeconds(project, beats)); return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0') }
+const bar = (beat: number) => Math.floor(beat / BAR + 1e-6) + 1
+const db = (volume: number) => volume <= 0.001 ? '−∞' : (volume > 1.0001 ? '+' : '') + (20 * Math.log10(volume)).toFixed(1).replace(/^-?0\.0$/, '0')
+const signed = (value: number) => value ? (value > 0 ? '+' : '−') + Math.abs(value) : '0'
+const initials = (name: string) => name.replace(/[^\p{L}\p{N} ]/gu, '').split(/\s+/).filter(Boolean).map(word => word[0]).join('').slice(0, 2).toUpperCase() || '♪'
+let toastTimer = 0
+function toast(text: string) { const e = $('#toast'); e.textContent = text; e.classList.add('on'); clearTimeout(toastTimer); toastTimer = window.setTimeout(() => e.classList.remove('on'), 4200) }
+
+/* ---------- saving ---------- */
+let saveTimer = 0, saving: Promise<boolean> | null = null, dirty = false
+function drawSaved(text: string, bad = false) { const e = $('#saved'); e.textContent = text; e.classList.toggle('bad', bad) }
+function queueSave() { dirty = true; drawSaved('Saving…'); clearTimeout(saveTimer); saveTimer = window.setTimeout(() => void flush(), 500) }
+async function flush(): Promise<boolean> {
+  clearTimeout(saveTimer)
+  while (saving) await saving
+  if (!dirty) return true
+  dirty = false
+  saving = (async () => {
+    try {
+      store.active = project.id
+      store.revision = (await saveProjects(store)).revision
+      if (!dirty) drawSaved('Saved')
+      return true
+    } catch (error) {
+      dirty = true
+      drawSaved('Not saved', true)
+      $('#saved').title = message(error)
+      saveTimer = window.setTimeout(() => void flush(), 5000)
+      return false
+    }
+  })()
+  const result = await saving
+  saving = null
+  return result
+}
+// The desktop window asks this before it closes.
+;(window as unknown as { saveWorkspaceBeforeClose: () => Promise<boolean | 'busy'> }).saveWorkspaceBeforeClose = async () => {
+  const saved = await flush()
+  return saved && jobs.some(job => !job.error) ? 'busy' : saved
+}
+
+/* ---------- changes and undo ---------- */
+const state = () => JSON.stringify({ bpm: project.bpm, key: project.key, tracks: project.tracks })
+function commit(before: string) {
+  if (before === state()) return false
+  undo.push(before)
+  if (undo.length > 300) undo.shift()
+  redo = []
+  queueSave()
+  engine.update(project)
+  return true
+}
+// Song tempos live in the library. This brings the open mix in line with them.
+function followLibrary() {
+  const before = state()
+  refreshTracks(project, song)
+  if (before !== state()) queueSave()
+  engine.update(project)
+}
+function change(work: () => void) { const before = state(); work(); commit(before); draw() }
+function travel(from: string[], to: string[]) {
+  if (!from.length) return
+  to.push(state())
+  Object.assign(project, JSON.parse(from.pop()!))
+  queueSave()
+  followLibrary()
+  draw()
+}
+function openProject(next: Project) {
+  engine.pause()
+  engine.seek(0)
+  project = next
+  undo = []; redo = []
+  Object.assign(view, { beat: 0, x: 0, section: null, row: project.tracks[0]?.id ?? '', fit: true })
+  queueSave()
+  followLibrary()
+  loadWaves()
+  draw()
+}
+
+/* ---------- library and analysis ---------- */
+async function refresh() {
+  library = await loadLibrary()
+  followLibrary()
+  loadWaves()
+  draw()
+  for (const item of library) {
+    const analysis = item.analysis
+    if (item.fingerprint && analysis?.fingerprint !== item.fingerprint && !analyzing.has(item.id)) void analyze(item)
+  }
+}
+let analysisQueue: Promise<unknown> = Promise.resolve()
+function analyze(item: LibrarySong) {
+  analyzing.set(item.id, 'Finding tempo and key')
+  drawList()
+  const work = analysisQueue.then(async () => {
+    try { await analyzeSong(item) } catch (error) { toast(item.name + ': ' + message(error)) }
+    library = await loadLibrary()
+    analyzing.delete(item.id)
+    followLibrary()
+    draw()
+  })
+  analysisQueue = work.catch(() => {})
+  return work
+}
+function loadWaves() {
+  for (const id of new Set(project.tracks.map(track => track.songId))) {
+    if (waves.has(id) || !song(id)) continue
+    const wave: Wave = { data: {}, top: 1, empty: new Set(), ready: false }
+    waves.set(id, wave)
+    void Promise.all(STEMS.map(async stem => {
+      const file = stemOf(song(id), stem)
+      if (!file) return
+      const peaks = await loadPeaks(file.id)
+      wave.data[stem] = peaks
+      let active = 0
+      for (const value of peaks.level) if (AMP[value] > 0.01) active++
+      if (active / Math.max(1, peaks.level.length) < 0.005) wave.empty.add(stem)
+    })).then(() => {
+      wave.top = Math.max(0.05, ...STEMS.flatMap(stem => wave.data[stem] ? [AMP[wave.data[stem].peak.reduce((a, b) => Math.max(a, b), 0)]] : []))
+      wave.ready = true
+      draw()
+    }, error => { waves.delete(id); toast(message(error)) })
+  }
+}
+
+/* ---------- new songs ---------- */
+let separating = false
+function addFiles(files: Iterable<File>) {
+  for (const file of files) {
+    const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
+    if (!SONG_EXTENSIONS.includes(extension)) { toast(file.name + ' is not a supported song file'); continue }
+    jobs.push({ id: newId(), file, name: file.name.replace(/\.[^.]+$/, ''), status: 'Waiting', progress: 0 })
+  }
+  drawList()
+  void work()
+}
+async function work() {
+  if (separating) return
+  separating = true
+  for (let job = next(); job; job = next()) {
+    const current = job
+    try {
+      const before = new Set(library.map(item => item.id))
+      const update = (status: string, progress = current.progress) => { current.status = status; current.progress = progress; drawList() }
+      update('Reading the song', 2)
+      if (current.pending) await saveJob(current.pending)
+      else {
+        const { hash, matches } = await checkDuplicates(current.file!)
+        if (matches.some(match => match.identical)) { toast(current.name + ' is already in your library'); jobs.splice(jobs.indexOf(current), 1); continue }
+        await separate(current.file!, hash, text => {
+          const percent = /(\d+)%/.exec(text)
+          if (percent) update('Separating stems ' + percent[1] + '%', 5 + Number(percent[1]) * 0.85)
+          else if (text.startsWith('Saving')) update('Saving stems', 93)
+          else if (text.includes('retrying on CPU')) update('Separating stems (slower, on the processor)')
+          else update('Separating stems')
+        })
+      }
+      library = await loadLibrary()
+      jobs.splice(jobs.indexOf(current), 1)
+      const added = library.find(item => !before.has(item.id))
+      if (added) await analyze(added)
+      toast((added?.name ?? current.name) + ' is ready. Drag it to the tracks.')
+    } catch (error) {
+      if (error instanceof SaveError) current.pending = error.job
+      current.error = message(error)
+      drawList()
+    }
+  }
+  separating = false
+  drawList()
+}
+const next = () => jobs.find(job => !job.error)
+
+/* ---------- drawing: songs ---------- */
+function drawList() {
+  const list = $('#list'), top = list.scrollTop, query = view.query.toLowerCase()
+  list.textContent = ''
+  for (const job of jobs) {
+    const card = make(`<div class="song ${job.error ? 'err' : ''}" style="--k:#6f6f78"><div class="r"><div class="cov">${esc(initials(job.name))}</div><div class="nm"><b title="${esc(job.name)}">${esc(job.name)}</b><span>${job.error ? 'Not added' : esc(job.status)}</span></div></div>
+      ${job.error ? `<div class="why">${esc(job.error)}</div><div class="acts"><button class="plus">Try again</button><button class="x">Dismiss</button></div>` : `<div class="bar"><i style="width:${job.progress}%"></i></div>`}</div>`)
+    if (job.error) {
+      within(card, '.plus').onclick = () => { job.error = undefined; job.status = 'Waiting'; drawList(); void work() }
+      within(card, '.x').onclick = () => { jobs.splice(jobs.indexOf(job), 1); drawList() }
+    }
+    list.append(card)
+  }
+  for (const item of library) {
+    const change = fitOf(item)
+    if (query && !(item.name + ' ' + (item.artist ?? '')).toLowerCase().includes(query)) continue
+    const grid = songGrid(item), key = songKey(item), used = project.tracks.find(track => track.songId === item.id), busy = analyzing.get(item.id)
+    const card = make(`<div class="song" draggable="true" style="--k:${used ? colorOf(used) : '#85858f'}"><div class="r"><div class="cov">${esc(initials(item.name))}</div><div class="nm"><b title="${esc(item.name)}">${esc(item.name)}</b><span>${esc(item.artist || 'Unknown artist')}</span></div><button class="chev" aria-label="More options for ${esc(item.name)}" title="Fix BPM or key, rename, delete">•••</button></div>
+      <div class="m num">${busy ? busy : grid ? `<b style="color:var(--${doubtful(item) ? 'yellow' : 'text'})">${grid.bpm.toFixed(1)}</b> BPM` : '<span class="warn">Tempo unknown</span>'}${key && !busy ? ` <span class="pill ${project.tracks.length && project.key && keysFit(key, project.key) ? 'ok' : ''}">${keyName(key)}</span>` : ''}<span class="fit" ${change ? `title="${change.title}"${change.big ? ' style="color:var(--yellow)"' : ''}` : ''}>${change ? change.text : item.duration ? Math.floor(item.duration / 60) + ':' + String(Math.floor(item.duration % 60)).padStart(2, '0') : ''}</span></div>
+      <div class="acts"><button class="plus">${used ? 'Add again' : 'Add to mix'}</button></div></div>`)
+    card.ondragstart = event => { dragged = item.id; card.classList.add('drag'); event.dataTransfer!.setData('text/plain', item.id); event.dataTransfer!.effectAllowed = 'copy' }
+    card.ondragend = () => { dragged = null; card.classList.remove('drag'); $('#ghost').style.display = 'none' }
+    within(card, '.plus').onclick = () => place(item, project.tracks.length ? Math.round(view.beat / BAR) * BAR : 0)
+    within(card, '.chev').onclick = event => songMenu(event.currentTarget as HTMLElement, item)
+    list.append(card)
+  }
+  if (!list.children.length) list.append(make(`<p style="color:var(--dim);padding:10px;line-height:1.5">${view.query ? 'No songs found.' : 'Your songs will show up here.'}</p>`))
+  list.scrollTop = top
+}
+// How much a song has to change to fit the open mix.
+function fitOf(item: LibrarySong) {
+  const grid = songGrid(item)
+  if (!project.tracks.length || !grid || analyzing.has(item.id)) return null
+  const percent = (tempoRatio(grid.bpm, mixBpm(project)) - 1) * 100, steps = fitSemitones(songKey(item), project.key), big = Math.abs(percent) > 8 || Math.abs(steps) > 3
+  return { big, title: big ? 'A big change, it may sound unnatural' : 'How much this song changes to fit the mix',
+    text: (Math.abs(percent) < 0.05 ? 'same tempo' : (percent > 0 ? '+' : '−') + Math.abs(percent).toFixed(1) + ' %') + (steps ? ', key ' + signed(steps) : '') }
+}
+function place(item: LibrarySong, at: number, track?: Track) {
+  if (!item.duration) return toast('The length of this song is unknown')
+  let grown = false
+  change(() => {
+    const end = projectEnd(project)
+    if (track) {
+      const copy = songSection(project, track, item, item.duration!, at)
+      copy.start = freeStart(project, track, copy.start, sectionBeats(project, track, copy))
+      track.sections.push(copy)
+      view.section = copy.id
+      view.row = track.id
+    } else {
+      const added = addSong(project, item, item.duration!, at)
+      view.section = added.sections[0].id
+      view.row = added.id
+    }
+    grown = projectEnd(project) > end
+  })
+  loadWaves()
+  if (grown) fit()
+  const placed = trackOf(), grid = songGrid(item)
+  if (!grid) return toast(`The tempo of ${item.name} is unknown. Set its BPM in the ••• menu, then it can follow the mix.`)
+  if (!placed?.sync || project.tracks.length < 2) return
+  const rate = speed(project, placed), steps = semitones(project, placed, item)
+  toast(`${item.name}: ${rate === 1 ? 'tempo already matches' : grid.bpm.toFixed(1) + ' → ' + (grid.bpm * rate).toFixed(1) + ' BPM'}${steps ? ', key ' + signed(steps) : ', key fits'}`)
+}
+
+/* ---------- drawing: tracks ---------- */
+type Lane = { canvas: HTMLCanvasElement, lane: HTMLElement, track: Track, stem: StemKey | null }
+let lanes: Lane[] = []
+// The line under the song name: what happens with its tempo and key.
+function tempoLine(track: Track): { text: string, warn?: boolean, title?: string } {
+  const item = song(track.songId), grid = songGrid(item), doubt = doubtful(item), waiting = engine.state(track)
+  if (!item) return { text: 'This song is no longer in the library', warn: true }
+  if (waiting) return { text: waiting === 'loading' ? 'Loading sound…' : 'Adjusting sound…', title: 'You can keep working. The pitch may be slightly off until this is done.' }
+  if (!grid) return { text: 'Tempo unknown', warn: true, title: 'Set the BPM in the ••• menu of this song' }
+  if (doubt) return { text: `${doubt.typed} BPM typed in, measured ${doubt.found.toFixed(1)}`, warn: true, title: 'Open the ••• menu of this song to fix its tempo' }
+  const steps = semitones(project, track, item), key = steps ? ', key ' + signed(steps) : ''
+  if (!track.sync && tempoRatio(grid.bpm, mixBpm(project)) !== 1) return { text: grid.bpm.toFixed(1) + ', not synced' + key, warn: true, title: 'This song keeps its own tempo and drifts away from the others' }
+  const rate = speed(project, track), text = (rate === 1 ? grid.bpm.toFixed(1) + ' BPM' : `${grid.bpm.toFixed(1)} → ${(grid.bpm * rate).toFixed(1)}`) + key
+  return grid.steady ? { text } : { text: text + ', uneven', warn: true, title: 'The beat of this song shifts after breaks, or the drummer is live. Split it there and move the next part.' }
+}
+function drawStatus() {
+  drawPlay()
+  for (const track of project.tracks) {
+    const label = document.querySelector<HTMLElement>(`[data-track="${track.id}"] .tempo`), line = tempoLine(track)
+    if (label) { label.textContent = line.text; label.title = line.title ?? ''; label.classList.toggle('warn', !!line.warn) }
+  }
+}
+function caption(track: Track, section: Section) {
+  const on = STEMS.filter(stem => section.on[stem] && hasSound(track.songId, stem)), all = STEMS.filter(stem => hasSound(track.songId, stem))
+  if (!on.length) return 'off'
+  if (on.length === all.length) return 'All'
+  if (!section.on.vocals && on.length === all.length - 1 && all.includes('vocals')) return 'Instrumental'
+  return on.map(stem => STEM_LABEL[stem]).join(' + ')
+}
+const buttons = (channel: Channel, name: string) => `<button class="sq m ${channel.muted ? 'on' : ''}" title="Mute" aria-label="Mute ${esc(name)}" aria-pressed="${channel.muted}">M</button><button class="sq s ${channel.solo ? 'on' : ''}" title="Solo" aria-label="Solo ${esc(name)}" aria-pressed="${channel.solo}">S</button>`
+function bindChannel(row: HTMLElement, channel: Channel) {
+  within(row, '.m').onclick = () => change(() => { channel.muted = !channel.muted })
+  within(row, '.s').onclick = () => change(() => { channel.solo = !channel.solo })
+  const slider = within<HTMLInputElement>(row, 'input')
+  let before = state()
+  slider.onpointerdown = slider.onkeydown = () => { before = state() }
+  slider.oninput = () => { channel.volume = Number(slider.value) / 80; engine.update(project); paint() }
+  slider.onchange = () => { commit(before); draw() }
+  slider.ondblclick = () => change(() => { channel.volume = 1 })
+}
+function pick(row: string) { view.row = row; view.section = null; draw() }
+function drawRows() {
+  const rows = $('#rows'), top = rows.scrollTop
+  rows.textContent = ''
+  lanes = []
+  for (const track of project.tracks) {
+    const item = song(track.songId), grid = songGrid(item), name = item?.name ?? 'Missing song', line = tempoLine(track)
+    const is = (stems: Stems) => track.sections.length > 0 && track.sections.every(section => isSame(section.on, stems, track.songId))
+    const row = make(`<div class="row songrow ${view.row === track.id ? 'sel' : ''} ${item ? '' : 'gone'}" data-track="${track.id}" style="--k:${colorOf(track)}"><div class="h"><div class="t"><button class="chev" aria-label="Stems of ${esc(name)}" aria-expanded="${track.open}" title="Show stems">${track.open ? '▼' : '▶'}</button><b title="${esc(name)}">${esc(name)}</b>${buttons(track, name)}</div>
+      <div class="l"><button class="sync ${track.sync && grid ? 'on' : ''}" ${grid ? '' : 'disabled'} aria-pressed="${track.sync}" aria-label="Sync ${esc(name)}" title="The song follows the tempo of the mix and its bars line up">SYNC</button><span class="tempo num ${line.warn ? 'warn' : ''}" title="${esc(line.title ?? '')}">${esc(line.text)}</span></div>
+      <div class="l"><span class="seg"><button data-m="all" class="${is(ALL) ? 'on' : ''}">All</button><button data-m="vocals" class="${is(VOCALS) ? 'on' : ''}">Vocals</button><button data-m="instrumental" class="${is(INSTRUMENTAL) ? 'on' : ''}">Instr.</button></span><input type="range" min="0" max="100" value="${Math.round(track.volume * 80)}" title="Volume, double-click to reset" aria-label="Volume of ${esc(name)}"></div></div><div class="lane"><canvas></canvas></div></div>`)
+    within(row, '.chev').onclick = () => { track.open = !track.open; queueSave(); draw() }
+    row.querySelectorAll<HTMLButtonElement>('.seg button').forEach(button => {
+      button.onclick = () => change(() => { for (const section of track.sections) section.on = { ...(button.dataset.m === 'all' ? ALL : button.dataset.m === 'vocals' ? VOCALS : INSTRUMENTAL) } })
+    })
+    within(row, '.sync').onclick = () => {
+      change(() => setSync(project, track, item, !track.sync))
+      if (!track.sync) toast('SYNC is off: the song keeps its own tempo and drifts away from the others')
+    }
+    bindChannel(row, track)
+    within(row, '.h').onmousedown = event => { if (!(event.target as Element).closest('button,input')) pick(track.id) }
+    rows.append(row)
+    bindLane(within(row, '.lane'), track, null)
+    if (!track.open) continue
+    const empty: string[] = []
+    for (const stem of STEMS) {
+      if (!stemOf(item, stem)) continue
+      if (!hasSound(track.songId, stem)) { empty.push(STEM_LABEL[stem]); if (!view.showEmpty) continue }
+      const id = track.id + '/' + stem, channel = track.stems[stem]
+      const line = make(`<div class="row stem ${view.row === id ? 'sel' : ''}" data-stem="${stem}" style="--k:${colorOf(track)}"><div class="h"><b>${STEM_LABEL[stem]}</b><input type="range" min="0" max="100" value="${Math.round(channel.volume * 80)}" title="Volume, double-click to reset" aria-label="Volume of ${STEM_LABEL[stem]}">${buttons(channel, STEM_LABEL[stem])}</div><div class="lane"><canvas></canvas></div></div>`)
+      bindChannel(line, channel)
+      within(line, '.h').onmousedown = event => { if (!(event.target as Element).closest('button,input')) pick(id) }
+      rows.append(line)
+      bindLane(within(line, '.lane'), track, stem)
+    }
+    if (empty.length) {
+      const note = make(`<div class="hid">${empty.join(', ')}: empty. <button>${view.showEmpty ? 'Hide' : 'Show'}</button></div>`)
+      within(note, 'button').onclick = () => { view.showEmpty = !view.showEmpty; draw() }
+      rows.append(note)
+    }
+  }
+  if (!project.tracks.length) rows.append(make(`<div id="welcome"><b>${library.length ? 'Drag a song here to start the mix' : 'Start by dropping a song on the left'}</b>${library.length ? 'The first song sets the tempo. Then choose All, Vocals or Instr. and cut it into sections.' : 'It is split into vocals, drums, bass, guitar, piano and other. Your files stay on this Mac.'}</div>`))
+  rows.append(make('<div id="empty">Drop a song here for a new track</div>'), make('<div id="head"></div>'), make('<div id="ghost"></div>'))
+  rows.scrollTop = top
+}
+function bindLane(lane: HTMLElement, track: Track, stem: StemKey | null) {
+  lanes.push({ canvas: within<HTMLCanvasElement>(lane, 'canvas'), lane, track, stem })
+  for (const section of track.sections) {
+    const on = stem ? section.on[stem] : STEMS.some(key => section.on[key])
+    const box = make(`<div class="clip ${view.section === section.id ? 'sel' : ''} ${on ? '' : 'off'}" data-id="${section.id}" title="${stem ? 'Double-click: turn this stem on or off in this section only' : 'Drag to move, drag the edges to trim'}"><span class="cap">${stem ? (on ? '' : 'off') : caption(track, section)}</span><div class="e l"></div><div class="e r"></div></div>`)
+    box.onmousedown = event => {
+      if (event.button) return
+      event.preventDefault()
+      event.stopPropagation()
+      const edge = (event.target as Element).classList
+      grab(event, track, section, stem, edge.contains('l') && edge.contains('e') ? 'left' : edge.contains('r') && edge.contains('e') ? 'right' : 'move')
+    }
+    if (stem) box.ondblclick = () => change(() => { section.on[stem] = !section.on[stem] })
+    lane.append(box)
+  }
+  lane.onmousedown = event => { if (!(event.target as Element).closest('.clip')) { view.section = null; seek(event); draw() } }
+}
+function grab(event: MouseEvent, track: Track, section: Section, stem: StemKey | null, kind: 'move' | 'left' | 'right') {
+  const before = state(), x = event.clientX, from = { ...section }, size = sectionBeats(project, track, section), rate = speed(project, track), row = stem ? track.id + '/' + stem : track.id, total = length(track.songId)
+  let moved = false
+  // Redraw a little later, so a double-click still lands on the same element.
+  if (view.section !== section.id || view.row !== row) {
+    view.section = section.id
+    view.row = row
+    document.querySelectorAll('.clip').forEach(box => box.classList.toggle('sel', (box as HTMLElement).dataset.id === section.id))
+    drawMix()
+    drawTools()
+  }
+  const others = track.sections.filter(item => item !== section)
+  const floor = Math.max(0, ...others.filter(item => item.start < from.start).map(item => sectionEnd(project, track, item)))
+  const ceiling = Math.min(Infinity, ...others.filter(item => item.start > from.start).map(item => item.start))
+  const reach = () => 6 / view.zoom
+  const onMove = (next: MouseEvent) => {
+    if (!moved && Math.abs(next.clientX - x) < 3) return
+    moved = true
+    const delta = (next.clientX - x) / view.zoom, step = next.metaKey || next.altKey ? 0 : view.snap
+    const snap = (value: number) => { const line = step ? Math.round(value / step) * step : value; return Math.abs(line - value) <= reach() ? line : value }
+    if (kind === 'move') {
+      section.start = freeStart(project, track, magnet(project, track, song(track.songId), from, from.start + delta, step, reach()), size, section)
+    } else if (kind === 'left') {
+      const earliest = Math.max(floor, from.start - toBeats(project, from.a / rate))
+      section.start = Math.max(earliest, Math.min(from.start + size - MIN_BEATS, snap(from.start + delta)))
+      section.a = Math.max(0, from.a + toSeconds(project, section.start - from.start) * rate)
+    } else {
+      const latest = Math.min(ceiling, from.start + toBeats(project, (total - from.a) / rate))
+      const end = Math.min(latest, Math.max(from.start + MIN_BEATS, snap(from.start + size + delta)))
+      section.b = Math.min(total, from.a + toSeconds(project, end - from.start) * rate)
+    }
+    layout()
+  }
+  const onUp = () => {
+    removeEventListener('mousemove', onMove)
+    removeEventListener('mouseup', onUp)
+    if (commit(before)) draw()
+    else window.setTimeout(() => { if (view.section === section.id) drawRowsSoon() }, 260)
+  }
+  addEventListener('mousemove', onMove)
+  addEventListener('mouseup', onUp)
+}
+function drawRowsSoon() { document.querySelectorAll<HTMLElement>('.row').forEach(row => row.classList.toggle('sel', (row.dataset.track ?? '') === view.row)) }
+
+/* ---------- drawing: waveforms and ruler ---------- */
+const AMP = Float32Array.from({ length: 256 }, (_, value) => (value / 255) ** 2 * 1.5)
+const mixed = (a: string, b: string, part: number) => {
+  const rgb = (color: string) => [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16)), to = rgb(b)
+  return 'rgb(' + rgb(a).map((value, i) => Math.round(value * (1 - part) + to[i] * part)).join(',') + ')'
+}
+function prepare(canvas: HTMLCanvasElement): [CanvasRenderingContext2D, number, number] {
+  const ratio = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) { canvas.width = Math.round(w * ratio); canvas.height = Math.round(h * ratio) }
+  const g = canvas.getContext('2d')!
+  g.setTransform(ratio, 0, 0, ratio, 0, 0)
+  g.clearRect(0, 0, w, h)
+  return [g, w, h]
+}
+const barStep = () => [1, 2, 4, 8, 16, 32, 64, 128].find(step => step * BAR * view.zoom >= 64) ?? 256
+function paint() {
+  const step = barStep()
+  {
+    const [g, w, h] = prepare($<HTMLCanvasElement>('#rule canvas'))
+    for (let index = Math.floor(view.x / view.zoom / BAR / step) * step; ; index += step) {
+      const x = index * BAR * view.zoom - view.x
+      if (x > w) break
+      g.fillStyle = '#55555e'; g.fillRect(x, h - 8, 1, 8)
+      g.font = '500 12px "Helvetica Neue",sans-serif'; g.fillStyle = '#d5d5da'; g.fillText(String(index + 1), x + 5, 14)
+      g.font = '11px "Helvetica Neue",sans-serif'; g.fillStyle = '#84848d'; g.fillText(time(index * BAR), x + 5, 27)
+    }
+  }
+  for (const { canvas, track, stem } of lanes) {
+    const [g, w, h] = prepare(canvas), wave = waves.get(track.songId), color = colorOf(track), middle = h / 2, room = h / 2 - 7
+    g.fillStyle = '#1f1f24'
+    for (let index = Math.floor(view.x / view.zoom / BAR / step) * step; ; index += step) { const x = index * BAR * view.zoom - view.x; if (x > w) break; g.fillRect(x, 0, 1, h) }
+    if (step === 1) {
+      g.fillStyle = '#18181c'
+      for (let beat = Math.floor(view.x / view.zoom); ; beat++) { const x = beat * view.zoom - view.x; if (x > w) break; if (beat % BAR) g.fillRect(x, 0, 1, h) }
+    }
+    if (!wave?.ready) continue
+    for (const section of track.sections) {
+      const left = section.start * view.zoom - view.x, right = sectionEnd(project, track, section) * view.zoom - view.x, rate = speed(project, track)
+      const x0 = Math.max(0, Math.floor(left)), x1 = Math.min(w, right)
+      const stems = (stem ? [stem] : STEMS).filter(key => section.on[key] && wave.data[key])
+      if (x1 <= 0 || x0 >= w || !stems.length) continue
+      const perPixel = toSeconds(project, 1) / view.zoom * rate * PEAK_RATE, at = (x: number) => (section.a + toSeconds(project, (x + view.x) / view.zoom - section.start) * rate) * PEAK_RATE
+      const single = stems.length === 1, outer = new Path2D(), inner = new Path2D(), voice = new Path2D()
+      const gains = stems.map(key => track.volume * track.stems[key].volume / wave.top)
+      const boost = single ? 1.5 : 1.05, size = (value: number) => Math.min(1, value ** 0.8 * boost) * room
+      for (let x = x0; x < x1; x++) {
+        const i0 = Math.max(0, Math.floor(at(x))), i1 = Math.max(i0 + 1, Math.floor(at(x) + perPixel))
+        let peak = 0, level = 0, vocal = 0
+        stems.forEach((key, index) => {
+          const { peak: p, level: l } = wave.data[key]!, end = Math.min(i1, p.length)
+          let top = 0, average = 0, sum = 0
+          for (let i = i0; i < end; i++) { const value = AMP[p[i]]; if (value > top) top = value; average += value; sum += AMP[l[i]] }
+          if (end <= i0) return
+          const high = (top + average / (end - i0)) / 2 * gains[index], mean = sum / (end - i0) * gains[index]
+          if (high > peak) peak = high
+          if (key === 'vocals' && !single) vocal = mean
+          else level = Math.hypot(level, mean)
+        })
+        const a = size(peak), b = size(level * 0.8), c = vocal ? size(vocal * 1.5) : 0
+        outer.rect(x, middle - a, 1, a * 2 + 0.6)
+        inner.rect(x, middle - b, 1, b * 2 + 0.6)
+        if (c > 1) voice.rect(x, middle - c, 1, c * 2)
+      }
+      const heard = stems.some(key => audible(project, track, key)) ? 1 : 0.28
+      g.globalAlpha = heard; g.fillStyle = mixed(color, '#0b0b0c', 0.58); g.fill(outer)
+      g.fillStyle = mixed(color, single ? '#ffffff' : '#0b0b0c', 0.12); g.fill(inner)
+      g.globalAlpha = heard * 0.85; g.fillStyle = '#fff'; g.fill(voice); g.globalAlpha = 1
+    }
+  }
+}
+const smallest = () => Math.max(0.05, view.width / (Math.max(projectEnd(project), 16 * BAR) + 8))
+function layout() {
+  view.width = $('#rule').clientWidth
+  if (view.fit) { view.zoom = smallest(); view.x = 0 }
+  view.zoom = Math.max(smallest(), view.zoom)
+  view.x = Math.max(0, Math.min(view.x, (Math.max(projectEnd(project), 16 * BAR) + 16) * view.zoom - view.width))
+  $<HTMLInputElement>('#zoom').value = String(Math.log(view.zoom / smallest()) / Math.log(60 / smallest()) * 100)
+  for (const { lane, track } of lanes) for (const section of track.sections) {
+    const box = within(lane, `[data-id="${section.id}"]`)
+    if (box) { box.style.left = section.start * view.zoom - view.x + 'px'; box.style.width = Math.max(3, sectionBeats(project, track, section) * view.zoom - 1) + 'px' }
+  }
+  paint()
+  drawHead()
+}
+function fit() { view.fit = true; layout() }
+function zoomTo(value: number, anchor = Math.max(0, Math.min(view.width, view.beat * view.zoom - view.x))) {
+  const beat = (anchor + view.x) / view.zoom
+  view.zoom = Math.max(smallest(), Math.min(60, value))
+  view.fit = view.zoom <= smallest() * 1.001
+  view.x = beat * view.zoom - anchor
+  layout()
+}
+function drawHead() {
+  const x = view.beat * view.zoom - view.x, head = $('#head'), side = $('#rule').offsetLeft - $('#rows').offsetLeft
+  head.style.display = x < 0 || x > view.width ? 'none' : 'block'
+  head.style.left = side + x + 'px'
+  head.style.height = Math.max($('#rows').clientHeight, $('#empty').offsetTop) + 'px'
+  within($('#pos'), 'b').textContent = bar(view.beat) + '.' + (Math.floor((view.beat + 1e-6) % BAR) + 1)
+  within($('#pos'), 'span').textContent = time(view.beat) + ' / ' + time(projectEnd(project))
+}
+const held = [0, 0]
+function drawMeter() {
+  const peaks = engine.peaks()
+  document.querySelectorAll<HTMLElement>('#meter i').forEach((line, i) => {
+    held[i] = Math.max(peaks[i], held[i] * 0.9)
+    const level = held[i] < 0.001 ? 0 : Math.max(0, Math.min(1, 1 + 20 * Math.log10(held[i]) / 48))
+    within(line, 'u').style.clipPath = `inset(0 ${100 - level * 100}% 0 0)`
+    line.classList.toggle('clip', held[i] >= 1)
+  })
+}
+function seek(event: MouseEvent) {
+  const beat = (event.clientX - $('#rule').getBoundingClientRect().left + view.x) / view.zoom
+  view.beat = Math.max(0, view.snap ? Math.round(beat / view.snap) * view.snap : beat)
+  engine.seek(toSeconds(project, view.beat))
+  drawHead()
+}
+
+/* ---------- drawing: selection ---------- */
+function drawMix() {
+  const panel = $('#mix')
+  panel.textContent = ''
+  const track = trackOf(), stem = view.row.split('/')[1] as StemKey | undefined
+  if (!track) return void panel.append(make('<div class="grp"><h3>Click a track or a section to adjust it.</h3></div>'))
+  const item = song(track.songId), channel = stem ? track.stems[stem] : track, section = track.sections.find(entry => entry.id === view.section)
+  panel.style.setProperty('--k', colorOf(track))
+  const name = make(`<div class="grp who"><h3>${stem ? 'Stem' : 'Song'}</h3><div><b>${stem ? STEM_LABEL[stem] : esc(item?.name ?? 'Missing song')}</b><span>${esc(stem ? item?.name ?? '' : item?.artist || 'Unknown artist')}</span></div></div>`)
+  const volume = make(`<div class="grp"><h3>Volume</h3><div class="step"><button aria-label="Quieter">−</button><b class="num" style="min-width:62px">${db(channel.volume)} dB</b><button aria-label="Louder">+</button></div></div>`)
+  const louden = (amount: number) => change(() => { channel.volume = Math.min(1.25, Math.max(0.01, channel.volume * 10 ** (amount / 20))) })
+  const [quieter, louder] = volume.querySelectorAll<HTMLButtonElement>('.step button')
+  quieter.onclick = () => louden(-1)
+  louder.onclick = () => louden(1)
+  const move = make(`<div class="grp"><h3>Move ${section ? 'this section' : 'the whole track'}</h3><div class="step move"><button data-d="-1" data-u="beat" title="One beat earlier (Shift + left arrow)">− beat</button><button data-d="-1" data-u="ms" title="10 milliseconds earlier (left arrow)">− 10 ms</button><button data-d="1" data-u="ms" title="10 milliseconds later (right arrow)">+ 10 ms</button><button data-d="1" data-u="beat" title="One beat later (Shift + right arrow)">+ beat</button></div></div>`)
+  move.querySelectorAll<HTMLElement>('button').forEach(button => { button.onclick = () => nudge(Number(button.dataset.d), button.dataset.u as 'ms' | 'beat') })
+  panel.append(name, volume, move)
+  const own = songKey(item), steps = semitones(project, track, item)
+  const note = !own ? 'Key unknown' : steps ? `${keyName(own)} → ${keyName(shiftKey(own, steps))}, drums unchanged` : `Original key ${keyName(own)}`
+  const tone = make(`<div class="grp"><h3>Song key</h3><div class="step"><button aria-label="Lower key">−</button><b class="num">${signed(steps)}</b><button aria-label="Higher key">+</button><button class="sync ${track.auto ? 'on' : ''}" aria-pressed="${track.auto}" title="Picks the smallest shift that fits the key of the mix">AUTO</button></div><span class="note">${note}</span></div>`)
+  const pitch = (value: number) => change(() => { track.semitones = Math.max(-12, Math.min(12, value)); track.auto = false })
+  const [lower, higher, auto] = tone.querySelectorAll<HTMLButtonElement>('button')
+  lower.onclick = () => pitch(steps - 1)
+  higher.onclick = () => pitch(steps + 1)
+  auto.onclick = () => change(() => { track.semitones = steps; track.auto = !track.auto })
+  panel.append(tone)
+  if (!section) return void panel.append(make('<div class="grp"><h3>Click a section on the track</h3><span style="color:var(--soft);max-width:52ch">Then choose here what plays in that section only, for example vocals without drums.</span></div>'))
+  const group = make(`<div class="grp"><h3>Selected section: bars ${bar(section.start + 0.01)} to ${bar(sectionEnd(project, track, section) - 0.01)}. What plays?</h3><div class="chips"></div></div>`)
+  for (const key of STEMS) {
+    if (!hasSound(track.songId, key)) continue
+    const chip = make(`<button class="${section.on[key] ? 'on' : ''}" aria-pressed="${section.on[key]}">${STEM_LABEL[key]}</button>`)
+    chip.onclick = () => change(() => { section.on[key] = !section.on[key] })
+    within(group, '.chips').append(chip)
+  }
+  panel.append(group)
+}
+function drawTools() {
+  const found = !!findSection(project, view.section)
+  $<HTMLButtonElement>('#dup').disabled = !found
+  $<HTMLButtonElement>('#del').disabled = !found && !project.tracks.some(track => track.id === view.row)
+  $<HTMLButtonElement>('#cut').disabled = !project.tracks.length
+  $<HTMLButtonElement>('#undo').disabled = !undo.length
+  $<HTMLButtonElement>('#redo').disabled = !redo.length
+  document.querySelectorAll<HTMLElement>('#snap button').forEach(button => button.classList.toggle('on', Number(button.dataset.v) === view.snap))
+  $('#proj').textContent = project.name + '  ▾'
+  const empty = !project.tracks.length
+  $('#bpm').textContent = empty || project.bpm === null ? '—' : project.bpm.toFixed(1)
+  $('#key').textContent = empty || !project.key ? '—' : keyName(project.key)
+  for (const id of ['#slower', '#faster', '#bpm', '#key']) $<HTMLButtonElement>(id).disabled = empty
+}
+let starting = false
+function drawPlay() {
+  const button = $('#play')
+  button.innerHTML = engine.playing ? PAUSE : PLAY
+  button.classList.toggle('on', engine.playing)
+  button.classList.toggle('wait', starting)
+  button.setAttribute('aria-label', engine.playing ? 'Pause' : 'Play')
+}
+function draw() { drawTools(); drawList(); drawRows(); drawMix(); drawPlay(); layout() }
+
+/* ---------- actions ---------- */
+async function togglePlay() {
+  if (engine.playing) { engine.pause(); view.beat = toBeats(project, engine.seconds); drawPlay(); drawHead(); return }
+  if (starting) return
+  if (!project.tracks.length) return toast('Add a song first')
+  starting = true
+  drawPlay()
+  try { await engine.play(project) } catch (error) { toast(message(error)) }
+  starting = false
+  drawPlay()
+  requestAnimationFrame(tick)
+}
+function tick() {
+  drawMeter()
+  if (!engine.playing) { if (held.some(value => value > 0.001)) requestAnimationFrame(tick); return }
+  view.beat = toBeats(project, engine.seconds)
+  if (view.beat >= projectEnd(project)) { engine.pause(); view.beat = projectEnd(project); drawPlay() }
+  const x = view.beat * view.zoom - view.x
+  if (x > view.width * 0.9 || x < 0) { view.x = Math.max(0, view.beat * view.zoom - view.width * 0.1); layout() }
+  drawHead()
+  requestAnimationFrame(tick)
+}
+function cut() {
+  const track = trackOf() ?? (project.tracks.length === 1 ? project.tracks[0] : undefined)
+  if (!track) return toast('Click the track you want to split first')
+  const beat = view.snap ? Math.round(view.beat / view.snap) * view.snap : view.beat
+  if (!track.sections.some(section => beat > section.start + MIN_BEATS && beat < sectionEnd(project, track, section) - MIN_BEATS)) return toast('Move the red line over this song to split it')
+  change(() => { view.section = splitAt(project, track, beat)!.id; view.row = track.id })
+}
+function remove() {
+  const found = findSection(project, view.section), whole = project.tracks.find(track => track.id === view.row)
+  if (!found && !whole) return
+  if (!found) return change(() => { project.tracks = project.tracks.filter(track => track !== whole); view.row = project.tracks[0]?.id ?? '' })
+  change(() => {
+    found.track.sections = found.track.sections.filter(section => section !== found.section)
+    if (!found.track.sections.length) project.tracks = project.tracks.filter(track => track !== found.track)
+    view.section = null
+  })
+}
+function duplicate() {
+  const found = findSection(project, view.section)
+  if (found) change(() => { view.section = duplicateSection(project, found.track, found.section, view.snap).id })
+}
+
+// Small steps for lining songs up by ear. Holding the key is one undo step.
+let nudging: string | null = null
+function nudge(direction: number, unit: 'ms' | 'beat') {
+  const track = trackOf(), section = track?.sections.find(item => item.id === view.section)
+  if (!track?.sections.length) return
+  const before = state(), moved = shift(project, track, section, direction * (unit === 'beat' ? 1 : toBeats(project, 0.01)))
+  if (Math.abs(moved) < 1e-9) return toast(direction < 0 && !track.sections.some(item => item !== section && item.start < (section?.start ?? 0)) ? 'This is already at the start of the mix' : 'Another section is in the way')
+  if (nudging === null) commit(before)
+  else engine.update(project)
+  layout()
+  drawTools()
+}
+
+/* ---------- popovers ---------- */
+function pop(at: HTMLElement, html: string) {
+  const box = $('#pop'), from = at.getBoundingClientRect()
+  box.innerHTML = html
+  box.style.display = 'block'
+  box.style.left = Math.max(8, Math.min(innerWidth - box.offsetWidth - 8, from.left)) + 'px'
+  box.style.top = (from.bottom + box.offsetHeight + 10 > innerHeight ? Math.max(8, from.top - box.offsetHeight - 6) : from.bottom + 6) + 'px'
+  return box
+}
+const closePop = () => { $('#pop').style.display = 'none' }
+addEventListener('mousedown', event => { if (!(event.target as Element).closest('#pop')) closePop() }, true)
+function ask(at: HTMLElement, title: string, value: string, done: (text: string) => void) {
+  const box = pop(at, `<h4>${esc(title)}</h4><input type="text" maxlength="200" aria-label="${esc(title)}" value="${esc(value)}"><button class="main">Save</button>`), input = within<HTMLInputElement>(box, 'input')
+  const finish = () => { const text = input.value.trim(); if (text) { closePop(); done(text) } }
+  input.focus(); input.select()
+  input.onkeydown = event => { if (event.key === 'Enter') finish() }
+  within(box, '.main').onclick = finish
+}
+function freeName(wanted: string) {
+  const taken = new Set(store.projects.map(item => item.name.toLowerCase()))
+  let name = wanted
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = wanted + ' ' + n
+  return name
+}
+$('#proj').onclick = event => {
+  const at = event.currentTarget as HTMLElement, others = store.projects.filter(item => item !== project)
+  const box = pop(at, `<button class="it" data-do="new">New project</button><button class="it" data-do="copy">Duplicate this one</button><button class="it" data-do="name">Rename</button>${others.length ? `<hr><div class="scroll">${others.map(item => `<button class="it" data-open="${item.id}">${esc(item.name)}<span class="k">${item.tracks.length} ${item.tracks.length === 1 ? 'track' : 'tracks'}</span></button>`).join('')}</div><hr><button class="it bad" data-do="delete">Delete this project</button>` : ''}<hr><p style="margin:4px 8px">Saved automatically after every change.</p>`)
+  box.querySelectorAll<HTMLElement>('.it').forEach(button => {
+    button.onclick = () => {
+      closePop()
+      const open = store.projects.find(item => item.id === button.dataset.open)
+      if (open) return openProject(open)
+      if (button.dataset.do === 'name') return ask(at, 'Project name', project.name, name => { project.name = name; queueSave(); draw() })
+      if (button.dataset.do === 'delete') {
+        const sure = pop(at, `<h4>Delete “${esc(project.name)}”?</h4><p>Only the arrangement is deleted. The songs stay in your library.</p><button class="main">Delete project</button>`)
+        within(sure, '.main').onclick = () => { closePop(); store.projects = store.projects.filter(item => item !== project); openProject(store.projects[0]) }
+        return
+      }
+      const created = button.dataset.do === 'copy' ? { ...structuredClone(project), id: newId(), name: freeName(project.name + ' copy') } : newProject(freeName('New mix'))
+      store.projects.unshift(created)
+      openProject(created)
+    }
+  })
+}
+function askTrash(at: HTMLElement, item: LibrarySong) {
+  const here = project.tracks.some(track => track.songId === item.id), others = store.projects.filter(entry => entry !== project && entry.tracks.some(track => track.songId === item.id))
+  const box = pop(at, `<h4>Move “${esc(item.name)}” to the Trash?</h4><p>The separated stems go to the Trash, so you can still get them back. Your original song file is not touched.${here ? ' Its tracks are removed from this mix.' : ''}${others.length ? ` It is also used in ${others.map(entry => '“' + esc(entry.name) + '”').join(', ')}.` : ''}</p><button class="main">Move to Trash</button>`)
+  within(box, '.main').onclick = async () => {
+    closePop()
+    try {
+      await trashSong(item.id)
+      library = await loadLibrary()
+      waves.delete(item.id)
+      if (here) change(() => { project.tracks = project.tracks.filter(track => track.songId !== item.id); view.section = null; view.row = project.tracks[0]?.id ?? '' })
+      else draw()
+      toast(item.name + ' is in the Trash')
+    } catch (error) { toast(message(error)) }
+  }
+}
+function setTempo(bpm: number) {
+  if (!(bpm >= 40 && bpm <= 250)) return toast('Enter a tempo between 40 and 250')
+  change(() => setMixTempo(project, bpm))
+}
+const stepTempo = (direction: number, small: boolean) => {
+  const size = small ? 0.1 : 1, now = mixBpm(project) / size
+  setTempo(Number(((direction > 0 ? Math.floor(now + 1e-3) + 1 : Math.ceil(now - 1e-3) - 1) * size).toFixed(1)))
+}
+$('#slower').onclick = event => stepTempo(-1, event.shiftKey)
+$('#faster').onclick = event => stepTempo(1, event.shiftKey)
+$('#bpm').onclick = event => {
+  const used = [...new Set(project.tracks.map(track => track.songId))].map(id => ({ item: song(id), grid: songGrid(song(id)) })).filter(entry => entry.item && entry.grid)
+  const box = pop(event.currentTarget as HTMLElement, `<h4>Tempo of the mix</h4><div class="f"><span>Enter BPM</span><input type="number" step="0.1" min="40" max="250" aria-label="Mix BPM" value="${mixBpm(project).toFixed(1)}"></div><button class="main">Set tempo</button><hr>${used.map(({ item, grid }) => `<button class="it" data-bpm="${grid!.bpm}">Same as ${esc(item!.name.slice(0, 24))}<span class="k num">${grid!.bpm.toFixed(1)}</span></button>`).join('')}`)
+  const input = within<HTMLInputElement>(box, 'input'), shown = input.value, apply = () => { closePop(); if (input.value !== shown) setTempo(Number(input.value)) }
+  input.focus(); input.select()
+  input.onkeydown = key => { if (key.key === 'Enter') apply() }
+  within(box, '.main').onclick = apply
+  box.querySelectorAll<HTMLElement>('[data-bpm]').forEach(button => { button.onclick = () => { closePop(); setTempo(Number(button.dataset.bpm)) } })
+}
+function pickKey(at: HTMLElement, title: string, current: string | null, text: string, extra: string, done: (key: string | null) => void) {
+  const box = pop(at, `<h4>${esc(title)}</h4><div class="keys">${KEYS.map(({ key, name }) => `<button data-key="${key}" class="${current === key ? 'on' : ''}">${name}</button>`).join('')}</div><p>${text}</p>${extra}`)
+  box.querySelectorAll<HTMLElement>('[data-key]').forEach(button => { button.onclick = () => { closePop(); done(button.dataset.key || null) } })
+}
+function pickSongKey(at: HTMLElement, item: LibrarySong) {
+  const current = songKey(item), heard = measuredKeys(item), typed = item.analysis?.manualKey !== undefined
+  pickKey(at, 'Real key of ' + item.name, current, `Choose the key the song is really in. This does not change its sound.${heard.length > 1 ? ' The program heard ' + keyName(heard[0]) + ', then ' + heard.slice(1).map(keyName).join(', ') + '.' : ''}`,
+    typed && heard.length ? `<button class="it" data-key="">Use the measured key<span class="k">${keyName(heard[0])}</span></button>` : '', async key => {
+      try {
+        await correctKey(item.id, key && keyLabel(key))
+        library = await loadLibrary()
+        for (const entry of store.projects) if (entry !== project) followKey(entry, song, item.id, current)
+        change(() => followKey(project, song, item.id, current))
+        queueSave()
+        // The shift of this song can change even when the mix itself does not.
+        engine.update(project)
+        draw()
+        toast(`${item.name} is now in ${keyName(songKey(song(item.id)) ?? '')}`)
+      } catch (error) { toast(message(error)) }
+    })
+}
+$('#key').onclick = event => {
+  pickKey(event.currentTarget as HTMLElement, 'Key of the mix', project.key, 'Songs with AUTO on shift by the smallest step that fits.', '', key => change(() => { project.key = key }))
+}
+function songMenu(at: HTMLElement, item: LibrarySong) {
+  const detected = measureGrid(item)?.bpm, manual = item.analysis?.manualBpm, grid = songGrid(item)
+  const box = pop(at, `<h4>${esc(item.name)}</h4><p>${manual !== undefined ? `You entered ${manual} BPM. ${detected ? `The program measured ${detected.toFixed(1)}.` : ''}` : detected ? `The program measured ${detected.toFixed(1)} BPM.` : 'The program could not find the tempo.'} Enter the REAL tempo of this song only if that is wrong. This does not speed the song up or slow it down.</p>
+    <div class="f"><span>Real song BPM</span><span class="step"><button data-x="0.5" title="Half">÷2</button><input type="number" step="0.1" min="20" max="400" value="${grid ? grid.bpm.toFixed(1) : ''}" aria-label="Real song BPM"><button data-x="2" title="Double">×2</button></span></div>
+    <button class="main">Save BPM</button>${manual !== undefined && detected ? `<button class="it" data-do="detected" style="margin-top:6px">Use the measured tempo<span class="k num">${detected.toFixed(1)}</span></button>` : ''}<hr><button class="it" data-do="key">Fix the song key<span class="k">${songKey(item) ? keyName(songKey(item)!) : 'unknown'}</span></button><button class="it" data-do="name">Rename song</button><button class="it" data-do="artist">Change artist</button><button class="it" data-do="again">Find tempo and key again</button><hr><button class="it bad" data-do="trash">Move to Trash…</button>`)
+  const input = within<HTMLInputElement>(box, 'input')
+  const save = async (value: number | null) => {
+    closePop()
+    try {
+      await correctBpm(item.id, value)
+      library = await loadLibrary()
+      change(() => refreshTracks(project, song))
+    } catch (error) { toast(message(error)) }
+  }
+  box.querySelectorAll<HTMLElement>('[data-x]').forEach(button => { button.onclick = () => { input.value = (Number(input.value) * Number(button.dataset.x)).toFixed(1) } })
+  const shown = input.value
+  const submit = () => { if (input.value === shown) return closePop(); const value = Number(input.value); if (value >= 20 && value <= 400) void save(value); else toast('Enter a tempo between 20 and 400') }
+  within(box, '.main').onclick = submit
+  input.onkeydown = event => { if (event.key === 'Enter') submit() }
+  box.querySelectorAll<HTMLElement>('.it').forEach(button => {
+    button.onclick = () => {
+      if (button.dataset.do === 'detected') return void save(null)
+      if (button.dataset.do === 'again') { closePop(); return void analyze(item) }
+      if (button.dataset.do === 'trash') return askTrash(at, item)
+      if (button.dataset.do === 'key') return pickSongKey(at, item)
+      const artist = button.dataset.do === 'artist'
+      ask(at, artist ? 'Artist' : 'Song name', artist ? item.artist ?? '' : item.name, async text => {
+        try { await renameSong(item.id, artist ? item.name : text, artist ? text : item.artist ?? ''); library = await loadLibrary(); draw() } catch (error) { toast(message(error)) }
+      })
+    }
+  })
+}
+
+/* ---------- input ---------- */
+let dragged: string | null = null
+const dropBeat = (beat: number) => Math.max(0, view.snap ? Math.round(beat / BAR) * BAR : beat)
+const rows = $('#rows')
+rows.addEventListener('dragover', event => {
+  const item = dragged && song(dragged)
+  if (!item) return
+  event.preventDefault()
+  const box = rows.getBoundingClientRect(), side = $('#rule').offsetLeft - rows.offsetLeft, at = project.tracks.length ? dropBeat((event.clientX - box.left - side + view.x) / view.zoom) : 0
+  const row = (event.target as Element).closest<HTMLElement>('.songrow'), track = project.tracks.find(entry => entry.id === row?.dataset.track && entry.songId === item.id), target = track ? row! : $('#empty'), ghost = $('#ghost')
+  ghost.style.cssText = `display:block;top:${target.offsetTop + 4}px;height:${target.offsetHeight - 8}px;left:${side + at * view.zoom - view.x}px;width:${toBeats(project, (item.duration ?? 0) / (songGrid(item) ? tempoRatio(songGrid(item)!.bpm, mixBpm(project)) : 1)) * view.zoom}px`
+  ghost.dataset.at = String(at)
+  ghost.dataset.track = track?.id ?? ''
+})
+rows.addEventListener('drop', event => {
+  const item = dragged && song(dragged), ghost = $('#ghost')
+  if (!item) return
+  event.preventDefault()
+  const at = Number(ghost.dataset.at), track = project.tracks.find(entry => entry.id === ghost.dataset.track)
+  dragged = null
+  place(item, at, track)
+})
+addEventListener('dragover', event => { event.preventDefault(); if (!dragged && event.dataTransfer?.types.includes('Files')) $('#over').classList.add('on') })
+addEventListener('dragleave', event => { if (!event.relatedTarget) $('#over').classList.remove('on') })
+addEventListener('drop', event => { event.preventDefault(); $('#over').classList.remove('on'); if (event.dataTransfer?.files.length) addFiles(event.dataTransfer.files) })
+$('#drop').onclick = () => $('#file').click()
+$<HTMLInputElement>('#file').accept = SONG_EXTENSIONS.map(extension => '.' + extension).join(',')
+$('#file').onchange = event => { const input = event.currentTarget as HTMLInputElement; addFiles([...input.files ?? []]); input.value = '' }
+$<HTMLInputElement>('#q').oninput = event => { view.query = (event.currentTarget as HTMLInputElement).value; drawList() }
+$('#play').onclick = () => void togglePlay()
+$('#home').onclick = () => { view.beat = 0; view.x = 0; engine.seek(0); layout() }
+$('#undo').onclick = () => travel(undo, redo)
+$('#redo').onclick = () => travel(redo, undo)
+$('#cut').onclick = cut
+$('#dup').onclick = duplicate
+$('#del').onclick = remove
+$('#fit').onclick = fit
+document.querySelectorAll<HTMLElement>('#snap button').forEach(button => { button.onclick = () => { view.snap = store.snap = Number(button.dataset.v); queueSave(); drawTools() } })
+$<HTMLInputElement>('#zoom').oninput = event => zoomTo(smallest() * (60 / smallest()) ** (Number((event.currentTarget as HTMLInputElement).value) / 100))
+$('#tl').addEventListener('wheel', event => {
+  if (event.ctrlKey || event.metaKey) { event.preventDefault(); zoomTo(view.zoom * Math.exp(-event.deltaY * 0.01), event.clientX - $('#rule').getBoundingClientRect().left) }
+  else if (Math.abs(event.deltaX) > Math.abs(event.deltaY) || event.shiftKey) { event.preventDefault(); view.x += event.deltaX || event.deltaY; view.fit = false; layout() }
+}, { passive: false })
+$('#rule').onmousedown = event => {
+  seek(event)
+  const stop = () => { removeEventListener('mousemove', seek); removeEventListener('mouseup', stop) }
+  addEventListener('mousemove', seek)
+  addEventListener('mouseup', stop)
+}
+addEventListener('keydown', event => {
+  if ((event.target as Element).matches('input:not([type=range])')) { if (event.key === 'Escape') closePop(); return }
+  const key = event.key.toLowerCase(), command = event.metaKey || event.ctrlKey
+  if (command && key === 'z') { event.preventDefault(); if (event.shiftKey) travel(redo, undo); else travel(undo, redo); return }
+  if (command || event.altKey) return
+  if (key === ' ') { event.preventDefault(); (document.activeElement as HTMLElement | null)?.blur(); if (!event.repeat) void togglePlay() }
+  else if (key === 's') cut()
+  else if (key === 'd') duplicate()
+  else if (key === 'delete' || key === 'backspace') remove()
+  else if ((key === 'arrowleft' || key === 'arrowright') && !(event.target as Element).matches('input')) {
+    event.preventDefault()
+    nudging ??= state()
+    nudge(key === 'arrowleft' ? -1 : 1, event.shiftKey ? 'beat' : 'ms')
+  }
+  else if (key === 'home') $('#home').click()
+  else if (key === 'escape') closePop()
+})
+const settle = () => { if (nudging === null) return; const before = nudging; nudging = null; if (commit(before)) { drawTools(); drawMix() } }
+addEventListener('keyup', event => { if (event.key.startsWith('Arrow')) settle() })
+addEventListener('blur', settle)
+addEventListener('resize', layout)
+
+/* ---------- start ---------- */
+async function start() {
+  const saved = await loadProjects()
+  if (saved) { store = saved; project = store.projects.find(item => item.id === store.active) ?? store.projects[0] }
+  else store.projects = [project]
+  store.active = project.id
+  if (store.snap !== undefined && [0, 1, BAR].includes(store.snap)) view.snap = store.snap
+  view.row = project.tracks[0]?.id ?? ''
+  await refresh()
+  if (!dirty && !saving) drawSaved(saved ? 'Saved' : '')
+  engine.update(project)
+}
+draw()
+start().catch(error => { drawSaved('Not opened', true); $('#rows').prepend(make(`<div id="welcome"><b>The studio could not open</b>${esc(message(error))}</div>`)) })

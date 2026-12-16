@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import type { Connect } from 'vite'
 import { startProcessor } from './python'
 
+export const AUDIO_EXTENSIONS = ['wav', 'flac', 'mp3', 'm4a', 'aac', 'aif', 'aiff', 'ogg']
 const jobs = new Map<string, string>()
 export function separationJob(id: string) { return jobs.get(id) }
 const isStem = (name: string) => /^[a-z]+\.wav$/.test(name)
@@ -60,7 +61,7 @@ export function createSeparation(run = separate): Connect.NextHandleFunction { r
     } else res.writeHead(400).end()
     return
   }
-  if (!['wav', 'flac', 'mp3'].includes(id)) return void res.writeHead(400).end()
+  if (!AUDIO_EXTENSIONS.includes(id)) return void res.writeHead(400).end()
   if (busy) return void res.writeHead(409).end('Another song is being separated.')
   busy = true
   const token = randomUUID()

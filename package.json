@@ -12,6 +12,7 @@
     "typecheck": "tsc",
     "test": "playwright test",
     "desktop:processor": "node scripts/build-processor.mjs",
+    "native:build": "sh scripts/build-native.sh",
     "desktop:bundle": "npm run build && esbuild desktop/server.ts --bundle --platform=node --format=cjs --outfile=desktop/server.cjs",
     "desktop:test": "node scripts/desktop-smoke.cjs",
     "desktop:test-processor": "node scripts/desktop-smoke.cjs --processor",
@@ -57,6 +58,10 @@
       {
         "from": "media/desktop-build/processor",
         "to": "processor"
+      },
+      {
+        "from": "media/desktop-build/stretch",
+        "to": "stretch"
       },
       {
         "from": "media/desktop-ffmpeg",

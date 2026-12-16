@@ -24,6 +24,13 @@ export function startProcessor(action: 'separation' | 'analysis' | 'transform', 
   return child
 }
 
+// Helpers that are not the Python processor, but must also stop together with the app.
+export function watch(child: ChildProcess) {
+  children.add(child)
+  child.once('close', () => children.delete(child))
+  return child
+}
+
 export function stopProcessors() {
   for (const child of children) child.kill()
 }
