@@ -5,6 +5,7 @@ const os = require('node:os')
 
 async function main() {
   const packaged = process.argv.includes('--packaged')
+  const release = process.env.SHENANIGANZ_RELEASE ?? 'media/desktop-release'
   const gpu = process.argv.includes('--gpu')
   const env = { ...process.env, SHENANIGANZ_DESKTOP_TEST: '1', SHENANIGANZ_CLASSIC: '1', SHENANIGANZ_DEVICE: gpu ? 'gpu' : 'cpu' }
   const library = await fs.mkdtemp(path.join(os.tmpdir(), 'shenaniganz-desktop-test-'))
@@ -24,8 +25,8 @@ async function main() {
   }
   const launch = () => _electron.launch({
     ...(packaged ? { executablePath: path.resolve(process.platform === 'darwin'
-      ? 'media/desktop-release/mac-arm64/Sound Shenaniganz.app/Contents/MacOS/Sound Shenaniganz'
-      : 'media/desktop-release/win-unpacked/Sound Shenaniganz.exe') } : {}),
+      ? release + '/mac-arm64/Sound Shenaniganz.app/Contents/MacOS/Sound Shenaniganz'
+      : release + '/win-unpacked/Sound Shenaniganz.exe') } : {}),
     args: [...(packaged ? [] : ['.']), '--user-data-dir=' + path.resolve('media/electron-test-profile')],
     env, timeout: 30000 })
   let desktop = await launch()

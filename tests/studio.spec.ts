@@ -26,9 +26,9 @@ async function makeSong(name: string, seconds = 32, silentPiano = true) {
   if (silentPiano) await writeFile(join(folder, 'piano.wav'), audio(seconds, () => 0))
 }
 const tempos: Record<string, { bpm: number, downbeat: number }> = {}
-async function open(page: Page) {
+async function open(page: Page, screen: 'Edit' | 'Make mashup' | '' = 'Edit') {
   // Finding the parts of a song takes a while, so only the tests about parts do it.
-  await page.route('**/api/studio/parts/*', route => route.fulfill({ json: [] }))
+  await page.route('**/api/studio/parts/*', route => route.fulfill({ json: { parts: [] } }))
   await page.route('**/api/studio/analyze/*', async route => {
     const id = route.request().url().split('/').pop()!
     const { songs } = await (await page.request.get('/api/library', { headers: { 'X-Stem-Request': '1' } })).json()
@@ -37,6 +37,7 @@ async function open(page: Page) {
       keyAlternatives: [], firstBeat: downbeat, downbeat, beats: [], beatConfidence: 0.9, tempoFallback: false, keyVersion: 2 } })
   })
   await page.goto('/studio.html')
+  if (screen) await page.locator('#screen button', { hasText: screen }).click()
 }
 async function ready(page: Page, ...names: string[]) {
   await open(page)
@@ -57,7 +58,8 @@ async function seekBar(page: Page, bar: number) {
   await page.mouse.click(ruler.x + (bar - 1) * 4 * await beatWidth(page) + 0.5, ruler.y + 10)
 }
 
-test.afterEach(async () => {
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: 'ignoreErrors' })   // a test can end while the page still asks for something
   for (const folder of made.splice(0)) await rm(folder, { recursive: true, force: true })
   await rm(join(root(), '.studio'), { recursive: true, force: true })
   await rm(join(root(), 'library.json'), { force: true })
@@ -676,7 +678,7 @@ test('the helper finds parts on the server, and a name chosen by hand is kept', 
   await ready(page, 'Studio helper')
   const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, { songs } = await (await request.get('/api/library', { headers })).json()
   const url = '/api/studio/parts/' + songs.find((item: { name: string }) => item.name === 'Studio helper').id
-  const parts = await (await request.post(url, { headers })).json()
+  const { parts } = await (await request.post(url, { headers })).json()
   expect(parts.length).toBeGreaterThan(0)
   expect(parts.at(-1).end).toBeLessThanOrEqual(40.02)
   const kind = parts[0].kind === 'bridge' ? 'solo' : 'bridge'
@@ -684,10 +686,10 @@ test('the helper finds parts on the server, and a name chosen by hand is kept', 
   expect((await request.patch(url, { headers, data: { start: -5, kind } })).status()).toBe(404)
   expect((await request.patch(url, { headers, data: { start: parts[0].start, kind } })).ok()).toBe(true)
   // Asking again returns the saved parts at once.
-  expect((await (await request.post(url, { headers })).json())[0]).toMatchObject({ kind, found: parts[0].kind, fixed: true })
-  expect(Object.values(await (await request.get('/api/studio/parts', { headers })).json() as Record<string, unknown[]>).flat()[0]).toMatchObject({ kind })
+  expect((await (await request.post(url, { headers })).json()).parts[0]).toMatchObject({ kind, found: parts[0].kind, fixed: true })
+  expect(Object.values(await (await request.get('/api/studio/parts', { headers })).json() as Record<string, { parts: unknown[] }>).flatMap(item => item.parts)[0]).toMatchObject({ kind })
   await request.patch(url, { headers, data: { start: parts[0].start, kind: null } })
-  expect((await (await request.post(url, { headers })).json())[0]).toEqual(parts[0])
+  expect((await (await request.post(url, { headers })).json()).parts[0]).toEqual(parts[0])
 })
 
 test('the helper hears major and minor, and silence has no key', async ({ page, request }) => {
@@ -752,14 +754,15 @@ test('keys measured the old way are measured again once, and keys chosen by hand
 test('song parts are shown on the bars, selected with a click, copied and renamed', async ({ page }) => {
   await makeSong('Studio named')
   const parts: Record<string, unknown>[] = [['intro', 0, 4.6], ['verse', 4.6, 12.4], ['chorus', 12.4, 20.6], ['solo', 20.6, 28.4], ['outro', 28.4, 32]].map(([kind, start, end]) => ({ kind, start, end }))
-  await open(page)
+  await open(page, '')
   let id = ''
-  await page.route('**/api/studio/parts', async route => route.fulfill({ json: id ? { [id]: parts } : {} }))
+  await page.route('**/api/studio/parts', async route => route.fulfill({ json: id ? { [id]: { parts } } : {} }))
   await page.route('**/api/studio/parts/*', async route => {
     id = route.request().url().split('/').pop()!
     if (route.request().method() === 'PATCH') { const { start, kind } = route.request().postDataJSON(), part = parts.find(item => item.start === start)!; Object.assign(part, { found: part.kind, kind, fixed: true }) }
-    await route.fulfill({ json: parts })
+    await route.fulfill({ json: { parts } })
   })
+  await page.locator('#screen button', { hasText: 'Edit' }).click()
   await expect(card(page, 'Studio named')).toContainText(/BPM/)
   await expect(card(page, 'Studio named').locator('.mini i')).toHaveCount(5)
   await card(page, 'Studio named').getByRole('button', { name: 'Add to mix' }).click()
@@ -806,6 +809,113 @@ test('song parts correct the start of the bar when they agree', async ({ page })
   expect(result.right).toBeCloseTo(0.2, 2)
   expect(result.few).toBeCloseTo(0.2, 2)
   expect(result.start).toBeCloseTo(17.2, 2)
+})
+
+// Notes as the helper sends them: a header, then 40 numbers for every 50 ms. The same four chords all the time, with singing after the first eight bars.
+function notesFile(seconds: number, up: number) {
+  const rows = seconds * 20, data = new Float32Array(4 + rows * 40), chords = [[0, 4, 7], [9, 0, 4], [5, 9, 0], [7, 11, 2]]
+  data.set([1, 20, 0, 0])
+  for (let r = 0; r < rows; r++) {
+    const bars = Math.max(0, ((r + 0.5) / 20 - 0.5) / 2), chord = chords[Math.floor(bars) % 4].map(note => (note + up) % 12), row = data.subarray(4 + r * 40, 44 + r * 40), sung = bars >= 8 && bars < 40
+    row.set([-18, -16, -20, sung ? -17 : -90])
+    if (sung) row[4 + chord[Math.floor(bars * 4) % 3]] = 1
+    row[16 + chord[0]] = 1
+    for (const note of chord) row[28 + note] = 1
+  }
+  return Buffer.from(data.buffer)
+}
+test('Make mashup: two songs, three versions, simple changes, and Edit makes a separate mix', async ({ page }) => {
+  await makeSong('Studio singer', 100)
+  await makeSong('Studio band', 100)
+  // Everybody in these songs sings from the ninth bar to the fortieth.
+  const parts = [['intro', 0, 16.5], ['verse', 16.5, 48.5], ['chorus', 48.5, 80.5], ['outro', 80.5, 100]].map(([kind, start, end]) => ({ kind, start, end }))
+  await open(page, '')
+  await page.route('**/api/studio/parts/*', route => route.fulfill({ json: { parts } }))
+  await page.route('**/api/studio/notes/*', async route => {
+    const { songs } = await (await page.request.get('/api/library', { headers: { 'X-Stem-Request': '1' } })).json(), id = route.request().url().split('/').pop()
+    await route.fulfill({ contentType: 'application/octet-stream', body: notesFile(100, songs.find((song: { id: string }) => song.id === id).name === 'Studio band' ? 2 : 0) })
+  })
+  // Somebody who has no mix yet starts here.
+  await expect(page.locator('#mash')).toBeVisible()
+  await expect(page.locator('#tl')).toBeHidden()
+  for (const name of ['Studio singer', 'Studio band']) await expect(card(page, name)).toContainText(/BPM/)
+  const go = page.locator('.go'), slots = page.locator('.slot .name b'), versions = page.locator('.version')
+  await expect(go).toBeDisabled()
+  await card(page, 'Studio singer').getByRole('button', { name: 'Use vocals' }).click()
+  await page.locator('.slot.music .name').click()
+  await page.locator('#pop').getByRole('button', { name: 'Studio band' }).click()
+  await expect(slots).toHaveText(['Studio singer', 'Studio band'])
+  await expect(card(page, 'Studio band').getByRole('button', { name: 'Use music' })).toHaveClass(/on/)
+  await go.click()
+  await expect(versions).toHaveCount(3)
+  await expect(page.locator('.facts')).toContainText('120 BPM')
+  await expect(go).toHaveCount(0)
+  const store = async () => JSON.parse(await readFile(join(root(), '.studio', 'projects.json'), 'utf8'))
+  await settled(page)
+  const first = await store(), voice = (item: { mashup: { versions: { project: { tracks: { volume: number, sections: { start: number }[] }[] } }[] } }) => item.mashup.versions.map(version => version.project.tracks[1])
+  expect(first).toMatchObject({ screen: 'mash', mashup: { level: 0, timing: 0 } })
+  // The mix on the Edit screen was not touched.
+  expect(first.projects.map((item: { tracks: unknown[] }) => item.tracks.length)).toEqual([0])
+  // Listening: one version at a time, with the same button and the space bar.
+  await versions.nth(0).getByRole('button', { name: 'Play' }).click()
+  await expect(versions.nth(0).locator('.listen')).toHaveClass(/playing/)
+  await expect(page.locator('#pos span')).not.toHaveText(/^0:00/)
+  await versions.nth(2).getByRole('button', { name: 'Play' }).click()
+  await expect(versions.nth(2).locator('.listen')).toHaveClass(/playing/)
+  await expect(page.locator('.listen.playing')).toHaveCount(1)
+  await page.keyboard.press('Space')
+  await expect(page.locator('.listen.playing')).toHaveCount(0)
+  // The voice: softer, and a little later. Both count for all three versions.
+  await page.getByRole('slider', { name: 'Vocal volume' }).fill('-6')
+  await page.getByRole('button', { name: 'Later' }).click()
+  await page.getByRole('button', { name: '+ beat' }).click()
+  await expect(page.locator('.tune')).toContainText('−6 dB')
+  await expect(page.locator('.tune')).toContainText('+510 ms')
+  await settled(page)
+  voice(await store()).forEach((track, i) => {
+    expect(track.volume).toBeCloseTo(voice(first)[i].volume * 10 ** (-6 / 20), 4)
+    track.sections.forEach((section, k) => expect(section.start - voice(first)[i].sections[k].start).toBeCloseTo(1.02, 4))
+  })
+  // Edit opens a copy. Changes there do not reach the mashup.
+  await versions.nth(2).getByRole('button', { name: 'Edit' }).click()
+  await expect(page.locator('#tl')).toBeVisible()
+  await expect(page.locator('#proj')).toContainText('Studio singer × Studio band')
+  await expect(page.locator('.songrow')).toHaveCount(2)
+  await page.locator('.songrow .clip').first().click()
+  await page.keyboard.press('Delete')
+  await settled(page)
+  const after = await store()
+  expect(after.projects).toHaveLength(2)
+  expect(after.projects[0].tracks[0].sections.length).toBeLessThan(after.mashup.versions[2].project.tracks[0].sections.length + after.mashup.versions[2].project.tracks[1].sections.length)
+  expect(after.mashup.versions[2].project.tracks.map((track: { sections: unknown[] }) => track.sections.length)).toEqual(first.mashup.versions[2].project.tracks.map((track: { sections: unknown[] }) => track.sections.length))
+  // Keys for editing do nothing on the simple screen, and everything is there after a reload.
+  await page.locator('#screen button', { hasText: 'Make mashup' }).click()
+  await page.keyboard.press('Delete')
+  await settled(page)
+  await page.reload()
+  await expect(versions).toHaveCount(3)
+  await expect(page.locator('.tune')).toContainText('+510 ms')
+  expect((await store()).projects[0].tracks.map((track: { sections: unknown[] }) => track.sections.length)).toEqual(after.projects[0].tracks.map((track: { sections: unknown[] }) => track.sections.length))
+  await page.getByRole('button', { name: 'Swap the two songs' }).click()
+  await expect(slots).toHaveText(['Studio band', 'Studio singer'])
+  await expect(versions).toHaveCount(0)
+  await expect(go).toBeEnabled()
+})
+test('the helper hears the notes of the voice, the bass and the chords, and damaged mashups are refused', async ({ page, request }) => {
+  await makeSong('Studio notes', 20)
+  await ready(page, 'Studio notes')
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, { songs } = await (await request.get('/api/library', { headers })).json()
+  const response = await request.get('/api/studio/notes/' + songs.find((item: { name: string }) => item.name === 'Studio notes').id, { headers }), bytes = await response.body()
+  const all = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)), row = all.slice(4 + 40 * 200, 44 + 40 * 200), top = (from: number) => row.slice(from, from + 12).indexOf(Math.max(...row.slice(from, from + 12)))
+  expect([...all.slice(0, 2)]).toEqual([1, 20])
+  expect((all.length - 4) / 40 / 20).toBeCloseTo(20, 0)
+  // The voice is an A at 440 Hz, the bass is between A# and B at 60 Hz, and the rest is F (700 Hz) and A (900 Hz).
+  expect(top(4)).toBe(9)
+  expect([10, 11]).toContain(top(16))
+  expect([5, 9]).toContain(top(28))
+  const store = await (await request.get('/api/studio/projects', { headers })).json() ?? { version: 1, active: '', projects: [] }, project = { id: crypto.randomUUID(), name: 'Mix', bpm: 120, key: null, tracks: [] }
+  for (const mashup of [null, {}, { vocals: 'a', music: 'b', versions: [] }, { vocals: 'a', music: 'b', versions: [{ project: { ...project, bpm: -3 } }] }])
+    expect((await request.put('/api/studio/projects', { headers, data: { ...store, projects: [project], active: project.id, mashup } })).status()).toBe(400)
 })
 
 test('a song goes to the Trash with a warning, and its track leaves the mix', async ({ page }) => {

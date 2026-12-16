@@ -62,9 +62,10 @@ function schedule(context: BaseAudioContext, desk: Desk, project: Project, songs
       source.playbackRate.value = rate
       source.connect(edge).connect(fade).connect(desk.strip(track, stem, channelGain(project, track, stem)))
       const begin = when + Math.max(0, run.start - from), end = begin + length - elapsed, ramp = Math.min(EDGE, length / 2)
-      edge.gain.setValueAtTime(Math.min(1, elapsed / ramp, (length - elapsed) / ramp), begin)
+      edge.gain.setValueAtTime(Math.min(1, elapsed / ramp, (length - elapsed) / Math.max(ramp, Math.min(run.out ?? 0, length - ramp))), begin)
       if (elapsed < ramp) edge.gain.linearRampToValueAtTime(1, begin + ramp - elapsed)
-      if (elapsed < length - ramp) edge.gain.setValueAtTime(1, end - ramp)
+      const out = Math.max(ramp, Math.min(run.out ?? 0, length - ramp))
+      if (elapsed < length - out) edge.gain.setValueAtTime(1, end - out)
       edge.gain.linearRampToValueAtTime(0, end)
       if (swap && elapsed > 0) {
         fade.gain.setValueAtTime(0, when)

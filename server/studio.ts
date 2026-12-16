@@ -20,7 +20,8 @@ const DECODE_RATE = 44100
 const STORED_GAIN = 0.25
 const CACHE_LIMIT = 3 * 1024 ** 3
 const STRETCH_VERSION = 1
-const PARTS_VERSION = 1
+const PARTS_VERSION = 2   // 2: with beats
+const NOTES_VERSION = 1
 
 type StoredStem = { id: string, name: string, path: string, kind?: string, missing?: boolean, excluded?: boolean }
 type StoredSong = { id: string, path: string, stems: StoredStem[] }
@@ -30,6 +31,10 @@ const finite = (value: unknown, min: number, max: number) => typeof value === 'n
 const channel = (value: any) => value && finite(value.volume, 0, 2) && typeof value.muted === 'boolean' && typeof value.solo === 'boolean'
 
 export function validProjects(value: any): boolean {
+  // The last mashup is kept beside the projects. Its versions are mixes like any other.
+  const made = value?.mashup
+  if (made !== undefined && (!made || typeof made.vocals !== 'string' || typeof made.music !== 'string' || !Array.isArray(made.versions) || !made.versions.length || made.versions.length > 10 ||
+    !validProjects({ version: 1, projects: made.versions.map((item: any) => item?.project), active: made.versions[0]?.project?.id }))) return false
   if (!value || value.version !== 1 || !Array.isArray(value.projects) || !value.projects.length || value.projects.length > 1000) return false
   const ids = new Set<string>()
   for (const project of value.projects) {
@@ -45,7 +50,7 @@ export function validProjects(value: any): boolean {
           !finite(track.semitones, -12, 12)))) return false
       for (const section of track.sections) {
         if (!section || typeof section.id !== 'string' || !finite(section.start, 0, 1e6) || !finite(section.a, 0, 1e6) || !finite(section.b, 0, 1e6) ||
-          section.b <= section.a || (section.part !== undefined && !STEMS.includes(section.part)) || !section.on || !STEMS.every(stem => typeof section.on[stem] === 'boolean')) return false
+          section.b <= section.a || (section.out !== undefined && !finite(section.out, 0, 1e4)) || (section.part !== undefined && !STEMS.includes(section.part)) || !section.on || !STEMS.every(stem => typeof section.on[stem] === 'boolean')) return false
       }
     }
   }
@@ -89,13 +94,14 @@ export async function readPeaks(path: string) {
 // FFmpeg's own mono mix is 3 dB louder, which is enough to change what the networks hear.
 const MONO = 'aresample=44100,aformat=sample_fmts=flt:channel_layouts=stereo,pan=mono|c0=0.5*c0+0.5*c1'
 // Sends sound from FFmpeg to one of the helpers that listen, and returns its answer.
-async function ask(name: string, model: string, sound: string[], failed: string) {
+async function ask(name: string, model: string | null, sound: string[], failed: string) {
   const folder = process.env.SHENANIGANZ_STRETCH ? dirname(process.env.SHENANIGANZ_STRETCH) : resolve('media/desktop-build/stretch')
   const decode = watch(spawn('ffmpeg', ['-v', 'error', '-nostdin', ...sound, '-f', 'f32le', '-ar', '44100', '-'], { stdio: ['ignore', 'pipe', 'pipe'] }))
-  const listen = watch(spawn(join(folder, name), [join(folder, model)], { stdio: ['pipe', 'pipe', 'pipe'] }))
+  const listen = watch(spawn(join(folder, name), model ? [join(folder, model)] : [], { stdio: ['pipe', 'pipe', 'pipe'] }))
   if (listen.pid) try { setPriority(listen.pid, constants.priority.PRIORITY_BELOW_NORMAL) } catch {}
-  let text = '', detail = ''
-  listen.stdout!.on('data', chunk => { text += chunk })
+  const answer: Buffer[] = []
+  let detail = ''
+  listen.stdout!.on('data', chunk => answer.push(chunk))
   const steps = [decode, listen].map(child => new Promise<void>((done, fail) => {
     child.stderr!.on('data', chunk => { detail = (detail + chunk).slice(-400) })
     child.on('error', () => fail(new Error(child === listen ? `A part of the app is missing (${name}).` : 'FFmpeg is not available.')))
@@ -105,24 +111,28 @@ async function ask(name: string, model: string, sound: string[], failed: string)
   decode.stdout!.pipe(listen.stdin!)
   try { await Promise.all(steps) }
   catch (error) { for (const child of [decode, listen]) child.kill(); await Promise.allSettled(steps); throw error }
-  return JSON.parse(text)
+  return Buffer.concat(answer)
 }
 
-// The helper listens to the bass, the drums, everything else and the vocals as four channels.
-async function measureParts(groups: string[][], seconds: number) {
+// Two helpers listen to the bass, the drums, everything else and the vocals as four channels.
+function fourChannels(groups: string[][], seconds: number) {
   const files = groups.flat()
   let input = 0
   const channels = groups.map((group, i) => group.length
     ? group.map(() => { const n = input++; return `[${n}:a:0]${MONO}[f${n}]` }).join(';') + ';' + group.map((_, k) => `[f${input - group.length + k}]`).join('') + `amix=inputs=${group.length}:normalize=0:duration=longest,apad[g${i}]`
     : `anullsrc=r=44100:cl=mono[g${i}]`)
-  return nameParts((await ask('shenaniganz-parts', 'parts-model.bin', [...files.flatMap(file => ['-i', file]), '-filter_complex', channels.join(';') + ';[g0][g1][g2][g3]amerge=inputs=4[out]', '-map', '[out]',
-    '-t', String(seconds), '-ac', '4'], 'Could not find the parts of this song.')).parts)
+  return [...files.flatMap(file => ['-i', file]), '-filter_complex', channels.join(';') + ';[g0][g1][g2][g3]amerge=inputs=4[out]', '-map', '[out]',
+    '-t', String(seconds), '-ac', '4']
+}
+async function measureParts(sound: string[]) {
+  const { parts, beats, first } = JSON.parse(String(await ask('shenaniganz-parts', 'parts-model.bin', sound, 'Could not find the parts of this song.')))
+  return { parts: nameParts(parts), beats: beats as number[], first: first as number }
 }
 // The key is heard from the whole song, drums included, because that is how the network learned it.
 const KEY_ORDER = ['A', 'Bb', 'B', 'C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab']
 async function measureKey(files: string[]) {
-  const { key } = await ask('shenaniganz-key', 'key-model.bin', [...files.flatMap(file => ['-i', file]), '-filter_complex', files.map((_, i) => `[${i}:a:0]${MONO}[f${i}]`).join(';') + ';' + files.map((_, i) => `[f${i}]`).join('') + `amix=inputs=${files.length}:normalize=0:duration=longest[out]`,
-    '-map', '[out]', '-ac', '1'], 'Could not find the key of this song.') as { key: number[] | null }
+  const { key } = JSON.parse(String(await ask('shenaniganz-key', 'key-model.bin', [...files.flatMap(file => ['-i', file]), '-filter_complex', files.map((_, i) => `[${i}:a:0]${MONO}[f${i}]`).join(';') + ';' + files.map((_, i) => `[f${i}]`).join('') + `amix=inputs=${files.length}:normalize=0:duration=longest[out]`,
+    '-map', '[out]', '-ac', '1'], 'Could not find the key of this song.'))) as { key: number[] | null }
   const found = (key ?? []).map((chance, i) => ({ ...keyByLabel(KEY_ORDER[i % 12] + (i < 12 ? ' major' : ' minor'))!, confidence: chance })).sort((a, b) => b.confidence - a.confidence)
   return { key: found[0] ?? null, keyConfidence: found[0]?.confidence ?? 0, keyAlternatives: found.slice(1, 4), keyVersion: KEY_VERSION }
 }
@@ -262,7 +272,9 @@ export function createStudio(root: string, options: Options = {}): Connect.NextH
     }
   }
   // Parts are kept beside the projects, one small file per song. They are found again only when the sound files change.
-  type SavedParts = { version: number, source: string, parts: (Part & { found?: Part['kind'] })[] }
+  type FoundParts = { parts: (Part & { found?: Part['kind'] })[], beats: number[], first: number }
+  type SavedParts = FoundParts & { version: number, source: string }
+  const answer = ({ parts, beats, first }: SavedParts): FoundParts => ({ parts, beats, first })
   const partsFile = (song: string) => join(folder, 'parts', song + '.json')
   const readParts = async (song: string): Promise<SavedParts | null> => { try { return JSON.parse(await readFile(partsFile(song), 'utf8')) } catch { return null } }
   async function writeParts(song: string, saved: SavedParts) {
@@ -276,23 +288,37 @@ export function createStudio(root: string, options: Options = {}): Connect.NextH
     const files = await Promise.all(usableStems(song).map(async stem => { const { size, mtimeMs } = await stat(await stemPath(stem)); return [stem.id, stem.kind ?? stem.name, size, mtimeMs].join(':') }))
     return createHash('sha256').update([PARTS_VERSION, ...files.sort()].join('|')).digest('hex')
   }
+  async function soundOf(stems: StoredStem[]) {
+    const kindOf = (stem: StoredStem) => (stem.kind ?? stem.name.replace(/\.wav$/i, '')).toLowerCase(), named = ['bass', 'drums', 'vocals']
+    const paths = async (wanted: (kind: string) => boolean) => Promise.all(stems.filter(stem => wanted(kindOf(stem))).map(stemPath))
+    const groups = [await paths(kind => kind === 'bass'), await paths(kind => kind === 'drums'), await paths(kind => !named.includes(kind)), await paths(kind => kind === 'vocals')]
+    return fourChannels(groups, Math.max(...(await Promise.all(stems.map(peaks))).map(data => data.length / 2 / PEAK_RATE)))
+  }
+  // The notes of a song, measured the first time it is used in a mashup. The name of the file changes with the sound.
+  async function songNotes(song: StoredSong) {
+    const stems = usableStems(song)
+    if (!stems.length) throw new Error('No stems to analyze.')
+    const target = join(folder, 'notes', song.id + '-' + createHash('sha256').update(NOTES_VERSION + '|' + await partsSource(song)).digest('hex').slice(0, 16) + '.f32'), ready = await readFile(target).catch(() => null)
+    if (ready) return ready
+    const notes = await ask('shenaniganz-notes', null, await soundOf(stems), 'Could not read the notes of this song.'), temporary = target + '.' + randomUUID() + '.tmp'
+    await mkdir(join(folder, 'notes'), { recursive: true })
+    await writeFile(temporary, notes)
+    await rename(temporary, target)
+    return notes
+  }
   async function findParts(song: StoredSong) {
     const stems = usableStems(song)
     if (!stems.length) throw new Error('No stems to analyze.')
     const source = await partsSource(song), old = await readParts(song.id)
-    if (old?.source === source) return old.parts
-    const kindOf = (stem: StoredStem) => (stem.kind ?? stem.name.replace(/\.wav$/i, '')).toLowerCase(), named = ['bass', 'drums', 'vocals']
-    const paths = async (wanted: (kind: string) => boolean) => Promise.all(stems.filter(stem => wanted(kindOf(stem))).map(stemPath))
-    const groups = [await paths(kind => kind === 'bass'), await paths(kind => kind === 'drums'), await paths(kind => !named.includes(kind)), await paths(kind => kind === 'vocals')]
-    const seconds = Math.max(...(await Promise.all(stems.map(peaks))).map(data => data.length / 2 / PEAK_RATE))
-    const parts: SavedParts['parts'] = await measureParts(groups, seconds)
+    if (old?.source === source) return answer(old)
+    const found: FoundParts = await measureParts(await soundOf(stems))
     // Names chosen by hand stay when the parts are found again.
     for (const fixed of old?.parts.filter(part => part.fixed) ?? []) {
-      const same = parts.find(part => Math.abs(part.start - fixed.start) < 2)
+      const same = found.parts.find(part => Math.abs(part.start - fixed.start) < 2)
       if (same) Object.assign(same, { found: same.kind, kind: fixed.kind, fixed: true })
     }
-    await writeParts(song.id, { version: PARTS_VERSION, source, parts })
-    return parts
+    await writeParts(song.id, { version: PARTS_VERSION, source, ...found })
+    return found
   }
   async function readProjects() {
     let text: string
@@ -315,7 +341,7 @@ export function createStudio(root: string, options: Options = {}): Connect.NextH
       const [, action, id] = (req.url ?? '').split('?')[0].split('/')
       if (action === 'stretch' && req.method === 'GET') {
         const query = new URL(req.url!, 'http://localhost').searchParams, ratio = Number(query.get('ratio')), semitones = Number(query.get('semitones'))
-        if (!finite(ratio, 0.5, 2) || !Number.isInteger(semitones) || Math.abs(semitones) > 12) return void res.writeHead(400).end('Invalid tempo or key.')
+        if (!finite(ratio, 0.5, 2) || !finite(semitones, -12, 12)) return void res.writeHead(400).end('Invalid tempo or key.')
         const stem = (await songs()).flatMap(song => song.stems).find(item => item.id === id && !item.missing)
         if (!stem) return void res.writeHead(404).end('This stem is no longer in the library.')
         const data = await stretched(stem, ratio, semitones, query.has('cached'), stop => res.once('close', stop))
@@ -347,9 +373,15 @@ export function createStudio(root: string, options: Options = {}): Connect.NextH
         if (!song) return void res.writeHead(404).end('This song is no longer in the library.')
         return void json(await measureKey(await Promise.all(usableStems(song).map(stemPath))))
       }
+      if (action === 'notes' && req.method === 'GET') {
+        const song = (await songs()).find(item => item.id === id)
+        if (!song) return void res.writeHead(404).end('This song is no longer in the library.')
+        res.setHeader('Content-Type', 'application/octet-stream')
+        return void res.end(await songNotes(song))
+      }
       if (action === 'parts' && !id && req.method === 'GET') {
-        const all: Record<string, Part[]> = {}
-        for (const song of await songs()) { const saved = await readParts(song.id); if (saved && saved.source === await partsSource(song).catch(() => '')) all[song.id] = saved.parts }
+        const all: Record<string, FoundParts> = {}
+        for (const song of await songs()) { const saved = await readParts(song.id); if (saved && saved.source === await partsSource(song).catch(() => '')) all[song.id] = answer(saved) }
         return void json(all)
       }
       if (action === 'parts' && req.method === 'POST') {
@@ -367,7 +399,7 @@ export function createStudio(root: string, options: Options = {}): Connect.NextH
         const found = part.found ?? part.kind
         if (kind === null || kind === found) { part.kind = found; delete part.fixed; delete part.found } else Object.assign(part, { kind, found, fixed: true })
         await writeParts(id, saved)
-        return void json(saved.parts)
+        return void json(answer(saved))
       }
       if (action === 'projects' && req.method === 'GET') return void json(await readProjects())
       if (action === 'projects' && req.method === 'PUT') {

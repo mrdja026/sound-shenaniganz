@@ -1,4 +1,4 @@
-// Finds the parts of a song: intro, verse, chorus, bridge, solo, break, instrumental, outro.
+// Finds the parts of a song (intro, verse, chorus, bridge, solo, break, instrumental, outro), its beats and its downbeats.
 //   shenaniganz-parts <parts-model.bin> [number of models]
 //   stdin: 32-bit float at 44.1 kHz, four channels in this order: bass, drums, everything else, vocals. stdout: JSON.
 // The network is All-In-One by Taejun Kim and Juhan Nam (MIT), computed here directly, without Python.
@@ -21,7 +21,7 @@ struct Dense { int in, out; const float *w, *b; };
 struct Norm { const float *w, *b; };
 struct Attention { const float* rpb; Dense q, k, v, out; };
 struct Layer { Attention first, second; Norm before, after; Dense up, down; };
-struct Model { const float *conv[3], *convBias[3]; Norm embed; Layer time[DEPTH], stems[DEPTH]; Norm last; Dense section, function; };
+struct Model { const float *conv[3], *convBias[3]; Norm embed; Layer time[DEPTH], stems[DEPTH]; Norm last; Dense section, function, beat, downbeat; };
 
 static float half (uint16_t h)
 {
@@ -174,7 +174,8 @@ static Floats convolve (const Floats& x, int channels, long frames, int bands, c
     return y;
 }
 
-static void run (const Model& m, const std::vector<Floats>& spectra, long frames, int bands, Floats& section, Floats& function)
+struct Heard { Floats section, function, beat, downbeat; };
+static void run (const Model& m, const std::vector<Floats>& spectra, long frames, int bands, Heard& heard)
 {
     Work w;
     Floats x ((size_t) (STEMS * frames * DIM));
@@ -223,9 +224,73 @@ static void run (const Model& m, const std::vector<Floats>& spectra, long frames
     norm (m.last, x.data(), last.data(), STEMS * frames, DIM);
     for (int s = 0; s < STEMS; ++s) for (long t = 0; t < frames; ++t)
         std::memcpy (&joined[(size_t) ((t * STEMS + s) * DIM)], &last[(size_t) ((s * frames + t) * DIM)], sizeof (float) * DIM);
-    section.resize ((size_t) frames); function.resize ((size_t) (frames * LABELS));
-    dense (m.section, joined.data(), section.data(), frames);
-    dense (m.function, joined.data(), function.data(), frames);
+    for (Floats* f : { &heard.section, &heard.beat, &heard.downbeat }) f->resize ((size_t) frames);
+    heard.function.resize ((size_t) (frames * LABELS));
+    dense (m.section, joined.data(), heard.section.data(), frames);
+    dense (m.function, joined.data(), heard.function.data(), frames);
+    dense (m.beat, joined.data(), heard.beat.data(), frames);
+    dense (m.downbeat, joined.data(), heard.downbeat.data(), frames);
+}
+
+// Finds the most likely row of beats in 4/4, where the tempo can change only a little from one beat to the next.
+// The way of counting is the bar pointer model from madmom. The first downbeat is beats[first], and then every fourth beat.
+static std::vector<double> countBeats (const Floats& beat, const Floats& downbeat, int& first)
+{
+    static constexpr int SHORT = FPS * 60 / 215 + 1, LONG = FPS * 60 / 55, TEMPOS = LONG - SHORT + 1;
+    static constexpr float LOW = 0.05f, NEVER = -1e30f;
+    long from = 0, to = (long) beat.size();
+    while (from < to && std::max (beat[(size_t) from], downbeat[(size_t) from]) < LOW) ++from;
+    while (to > from && std::max (beat[(size_t) to - 1], downbeat[(size_t) to - 1]) < LOW) --to;
+    const long length = to - from;
+    first = 0;
+    if (length < 4 * LONG) return {};
+    int place[TEMPOS], size = 0;
+    for (int k = 0; k < TEMPOS; ++k) { place[k] = size; size += SHORT + k; }
+    Floats change (TEMPOS * TEMPOS);
+    for (int a = 0; a < TEMPOS; ++a)
+    {
+        double sum = 0, value[TEMPOS];
+        for (int b = 0; b < TEMPOS; ++b) sum += value[b] = std::exp (-100.0 * std::fabs ((double) (SHORT + b) / (SHORT + a) - 1));
+        for (int b = 0; b < TEMPOS; ++b) change[(size_t) (a * TEMPOS + b)] = value[b] / sum > 1e-12 ? (float) std::log (value[b] / sum) : NEVER;
+    }
+    Floats now ((size_t) (4 * size), 0.0f), ends (4 * TEMPOS);
+    std::vector<uint8_t> back ((size_t) (length * 4 * TEMPOS));
+    for (long t = 0; t < length; ++t)
+    {
+        const float down = downbeat[(size_t) (from + t)], other = std::max (1e-8f, beat[(size_t) (from + t)] - down), none = std::log (std::max (1e-8f, 1 - other - down) / 15), hit[2] = { std::log (std::max (1e-8f, other)), std::log (std::max (1e-8f, down)) };
+        for (int b = 0; b < 4; ++b) for (int k = 0; k < TEMPOS; ++k) ends[(size_t) (b * TEMPOS + k)] = now[(size_t) (b * size + place[k] + SHORT + k - 1)];
+        for (int b = 0; b < 4; ++b) for (int k = 0; k < TEMPOS; ++k)
+        {
+            float* at = &now[(size_t) (b * size + place[k])]; const int long_ = SHORT + k, near = (long_ - 1) / 16 + 1;
+            if (t)
+            {
+                std::memmove (at + 1, at, sizeof (float) * (size_t) (long_ - 1));
+                const float* old = &ends[(size_t) ((b + 3) % 4 * TEMPOS)]; float best = -2e30f; int which = k;
+                for (int a = 0; a < TEMPOS; ++a) { const float v = old[a] + change[(size_t) (a * TEMPOS + k)]; if (v > best) { best = v; which = a; } }
+                at[0] = best; back[(size_t) ((t * 4 + b) * TEMPOS + k)] = (uint8_t) which;
+            }
+            for (int i = 0; i < near; ++i) at[i] += hit[b == 0];
+            for (int i = near; i < long_; ++i) at[i] += none;
+        }
+    }
+    long best = std::max_element (now.begin(), now.end()) - now.begin();
+    int b = (int) (best / size), k = TEMPOS - 1, inside = (int) (best % size);
+    while (place[k] > inside) --k;
+    long t = length - 1 - (inside - place[k]);
+    std::vector<double> beats; std::vector<int> count;
+    while (t >= 0)
+    {
+        // The loudest moment in the first sixteenth of the beat is the hit itself.
+        long top = t;
+        for (long i = t; i < std::min (length, t + (SHORT + k - 1) / 16 + 1); ++i) if (std::max (beat[(size_t) (from + i)], downbeat[(size_t) (from + i)]) > std::max (beat[(size_t) (from + top)], downbeat[(size_t) (from + top)])) top = i;
+        beats.push_back ((double) (from + top) / FPS); count.push_back (b);
+        if (! t) break;
+        const int before = back[(size_t) ((t * 4 + b) * TEMPOS + k)];
+        b = (b + 3) % 4; k = before; t -= SHORT + k;
+    }
+    std::reverse (beats.begin(), beats.end());
+    if (! count.empty()) first = (4 - count.back()) % 4;
+    return beats;
 }
 
 static Floats spectrum (const Floats& audio, int channel, long frames, const float* filters, int bands)
@@ -307,25 +372,27 @@ int main (int count, char** args)
             Layer& s = m.stems[i];
             s.first = attention (HEADS * 81); s.before = layerNorm (DIM); s.after = layerNorm (DIM); s.up = linear (DIM, 4 * DIM); s.down = linear (4 * DIM, DIM);
         }
-        m.last = layerNorm (DIM); m.section = linear (STEMS * DIM, 1); m.function = linear (STEMS * DIM, LABELS);
+        m.last = layerNorm (DIM); m.section = linear (STEMS * DIM, 1); m.function = linear (STEMS * DIM, LABELS); m.beat = linear (STEMS * DIM, 1); m.downbeat = linear (STEMS * DIM, 1);
     }
-    std::vector<Floats> sections ((size_t) models), functions ((size_t) models);
+    std::vector<Heard> results ((size_t) models);
     {
         // A few at a time, so the computer stays usable.
         const int lanes = std::max (1, std::min (models, (int) std::thread::hardware_concurrency() / 2));
         std::vector<std::thread> pool;
-        for (int l = 0; l < lanes; ++l) pool.emplace_back ([&, l] { for (int n = l; n < models; n += lanes) run (nets[(size_t) n], spectra, frames, bands, sections[(size_t) n], functions[(size_t) n]); });
+        for (int l = 0; l < lanes; ++l) pool.emplace_back ([&, l] { for (int n = l; n < models; n += lanes) run (nets[(size_t) n], spectra, frames, bands, results[(size_t) n]); });
         for (auto& t : pool) t.join();
     }
-    Floats section ((size_t) frames), chance ((size_t) (frames * LABELS));
+    Floats section ((size_t) frames), beat ((size_t) frames), downbeat ((size_t) frames), chance ((size_t) (frames * LABELS));
     for (int n = 0; n < models; ++n)
     {
-        for (size_t i = 0; i < section.size(); ++i) section[i] += sections[(size_t) n][i] / (float) models;
-        for (size_t i = 0; i < chance.size(); ++i) chance[i] += functions[(size_t) n][i] / (float) models;
+        const Heard& h = results[(size_t) n];
+        for (size_t i = 0; i < section.size(); ++i) { section[i] += h.section[i] / (float) models; beat[i] += h.beat[i] / (float) models; downbeat[i] += h.downbeat[i] / (float) models; }
+        for (size_t i = 0; i < chance.size(); ++i) chance[i] += h.function[i] / (float) models;
     }
     if (const char* debug = std::getenv ("SHENANIGANZ_PARTS_DEBUG"))
         if (FILE* out = std::fopen (debug, "wb")) { std::fwrite (spectra[0].data(), 4, spectra[0].size(), out); std::fwrite (section.data(), 4, section.size(), out); std::fwrite (chance.data(), 4, chance.size(), out); std::fclose (out); }
-    for (auto& v : section) v = 1.0f / (1.0f + std::exp (-v));
+    for (Floats* f : { &section, &beat, &downbeat }) for (auto& v : *f) v = 1.0f / (1.0f + std::exp (-v));
+    int first = 0; const std::vector<double> beats = countBeats (beat, downbeat, first);
     for (long t = 0; t < frames; ++t)
     {
         float* p = &chance[(size_t) (t * LABELS)]; float top = *std::max_element (p, p + LABELS), sum = 0;
@@ -398,6 +465,8 @@ int main (int count, char** args)
         for (size_t k = 0; k < i; ++k) std::printf ("%s%.2f", k ? "," : "", alike (i, k));
         std::printf ("]}");
     }
+    std::printf ("],\"first\":%d,\"beats\":[", first);
+    for (size_t i = 0; i < beats.size(); ++i) std::printf ("%s%.2f", i ? "," : "", beats[i]);
     std::printf ("]}\n");
     return 0;
 }

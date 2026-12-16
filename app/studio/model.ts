@@ -14,14 +14,15 @@ export type Channel = { volume: number, muted: boolean, solo: boolean }
 export type Stems = Record<StemKey, boolean>
 // A section with a part belongs to one stem only. It lies over the song and plays instead of that stem,
 // so moving or deleting it brings the original back.
-export type Section = { id: string, start: number, a: number, b: number, on: Stems, part?: StemKey }
+// out: the length of a fade-out at its end, in beats.
+export type Section = { id: string, start: number, a: number, b: number, on: Stems, part?: StemKey, out?: number }
 export type Track = Channel & { id: string, songId: string, color: number, open: boolean, stems: Record<StemKey, Channel>, sections: Section[],
   // sync: follows the tempo of the mix. tempo: the real tempo of the song, copied from the library.
   // auto: shifts to a key that fits the mix. semitones: the shift chosen by hand when auto is off.
   sync: boolean, tempo: number | null, auto: boolean, semitones: number }
 export type Project = { id: string, name: string, bpm: number | null, key: string | null, tracks: Track[] }
 export type LibraryStem = { id: string, name: string, kind?: string, missing?: boolean, changed?: boolean, excluded?: boolean }
-export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, excluded?: boolean, stems: LibraryStem[], parts?: Part[] }
+export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, excluded?: boolean, stems: LibraryStem[], parts?: Part[], pulse?: Pulse }
 
 const perStem = <T>(value: (stem: StemKey) => T) => Object.fromEntries(STEMS.map(stem => [stem, value(stem)])) as Record<StemKey, T>
 export const ALL = perStem(() => true)
@@ -58,7 +59,10 @@ export const PART_KINDS = ['intro', 'verse', 'chorus', 'bridge', 'solo', 'break'
 export type PartKind = typeof PART_KINDS[number]
 export type Part = { start: number, end: number, kind: PartKind, found?: PartKind, fixed?: boolean }
 export const PART_LABEL: Record<PartKind, string> = { intro: 'Intro', verse: 'Verse', chorus: 'Chorus', bridge: 'Bridge', solo: 'Solo', break: 'Break', inst: 'Instrumental', drop: 'Drop', outro: 'Outro' }
-export type Grid = { bpm: number, downbeat: number, steady: boolean }
+// Beats heard by the network that finds the parts. The first downbeat is beats[first], and then every fourth beat.
+export type Pulse = { beats: number[], first: number }
+// beats: only in songs without a steady tempo, where every bar has its own place.
+export type Grid = { bpm: number, downbeat: number, steady: boolean, beats?: number[], first?: number }
 const measured = new Map<string, Grid>()
 const wave = (beats: number[], bpm: number) => {
   let x = 0, y = 0
@@ -68,13 +72,13 @@ const wave = (beats: number[], bpm: number) => {
 // The detector rounds beats to about 23 ms and loses count in quiet parts, so an average of its beats is slightly wrong.
 // This looks for the tempo at which all the beats fall on the same point of the bar grid.
 function beatGrid(song: LibrarySong | undefined): Grid | null {
-  const result = song?.analysis?.result, beats = result?.beats ?? []
-  if (!result?.bpm) return null
-  const key = [song!.id, beats.length, result.bpm, result.downbeat, beats[0], beats.at(-1)].join(':'), known = measured.get(key)
+  const result = song?.analysis?.result, pulse = song?.pulse && song.pulse.beats.length >= 32 ? song.pulse : undefined, beats = pulse?.beats ?? result?.beats ?? []
+  if (!pulse && !result?.bpm) return null
+  const key = [song!.id, beats.length, result?.bpm, result?.downbeat, beats[0], beats.at(-1), pulse?.first].join(':'), known = measured.get(key)
   if (known) return known
-  let grid: Grid = { bpm: result.bpm, downbeat: result.downbeat ?? result.firstBeat ?? 0, steady: true }
+  const gaps = beats.slice(1).map((beat, i) => beat - beats[i]), middle = [...gaps].sort((a, b) => a - b)[gaps.length >> 1], rough = pulse ? 60 / middle : result!.bpm!
+  let grid: Grid = { bpm: rough, downbeat: pulse ? beats[pulse.first] : result!.downbeat ?? result!.firstBeat ?? 0, steady: true }
   if (beats.length >= 16) {
-    const gaps = beats.slice(1).map((beat, i) => beat - beats[i]), middle = [...gaps].sort((a, b) => a - b)[gaps.length >> 1]
     const usual = gaps.filter(gap => Math.abs(gap / middle - 1) < 0.06), center = 60 * usual.length / usual.reduce((sum, gap) => sum + gap, 0)
     const search = (score: (bpm: number) => number) => {
       let best = center, top = -1, step = 0.03
@@ -82,21 +86,42 @@ function beatGrid(song: LibrarySong | undefined): Grid | null {
       for (; step > 1e-5; step /= 3) for (const bpm of [best - step / 1.5, best - step / 3, best + step / 3, best + step / 1.5]) { const value = score(bpm); if (value > top) { top = value; best = bpm } }
       return { best, top }
     }
-    const whole = search(bpm => wave(beats, bpm).size)
-    if (Math.abs(center / result.bpm - 1) < 0.03) {
-      if (whole.top >= 0.85) {
-        const { phase } = wave(beats, whole.best), period = 60 / whole.best
-        grid = { bpm: whole.best, downbeat: phase + Math.round((grid.downbeat - phase) / period) * period, steady: true }
+    const whole = search(bpm => wave(beats, bpm).size), { phase } = wave(beats, whole.best), period = 60 / whole.best
+    if (Math.abs(center / rough - 1) < 0.03) {
+      // One grid is right only when no passage of the song is clearly beside it.
+      const beside = () => {
+        const off: number[] = []
+        for (let i = 0; i + 16 <= beats.length; i += 8) { const local = wave(beats.slice(i, i + 16), whole.best); if (local.size > 0.8) { const away = (local.phase - phase) / period; off.push(Math.abs(away - Math.round(away)) * period) } }
+        return off.sort((a, b) => a - b)[Math.floor(off.length * 0.9)] ?? 0
+      }
+      if (whole.top >= 0.85 && (!pulse || beside() < 0.03)) {
+        let first = Math.round((grid.downbeat - phase) / period)
+        if (pulse) {
+          const votes = [0, 0, 0, 0]
+          for (let i = pulse.first; i < beats.length; i += BAR) votes[(Math.round((beats[i] - phase) / period) % BAR + BAR) % BAR]++
+          first = votes.indexOf(Math.max(...votes))
+        }
+        grid = { bpm: whole.best, downbeat: phase + first * period, steady: true }
       } else {
         // Breaks or a live drummer: the tempo of short parts is still reliable, one grid for the whole song is not.
         const parts: number[][] = []
         for (let i = 0; i < beats.length; i += 48) parts.push(beats.slice(i, i + 48))
-        grid = { bpm: search(bpm => parts.reduce((sum, part) => sum + wave(part, bpm).size * part.length, 0)).best, downbeat: grid.downbeat, steady: false }
+        grid = { bpm: search(bpm => parts.reduce((sum, part) => sum + wave(part, bpm).size * part.length, 0)).best, downbeat: grid.downbeat, steady: false, ...pulse && { beats: even(beats), first: pulse.first } }
       }
     }
   }
   measured.set(key, grid)
   return grid
+}
+// Takes the small unevenness out of heard beats, but keeps the way a band slows down and speeds up.
+function even(beats: number[]) {
+  return beats.map((_, i) => {
+    const from = Math.max(0, i - 8), near = beats.slice(from, i + 9), x = (near.length - 1) / 2, y = near.reduce((sum, value) => sum + value, 0) / near.length
+    let top = 0, bottom = 0
+    near.forEach((value, k) => { top += (k - x) * (value - y); bottom += (k - x) ** 2 })
+    const line = y + (i - from - x) * top / bottom
+    return Math.abs(line - beats[i]) < 0.05 ? line : beats[i]
+  })
 }
 // Verses and choruses start on the first beat of a bar. When most of them agree on another beat, the detector counted the bars from the wrong one.
 export function measureGrid(song: LibrarySong | undefined): Grid | null {
@@ -108,7 +133,7 @@ export function measureGrid(song: LibrarySong | undefined): Grid | null {
     if (Math.abs(away - near) < 0.3) votes[(near % BAR + BAR) % BAR]++
   }
   const top = votes.indexOf(Math.max(...votes))
-  return top && votes[top] >= borders.length * 0.6 ? { ...grid, downbeat: grid.downbeat + top * beat } : grid
+  return top && votes[top] >= borders.length * 0.6 ? { ...grid, downbeat: grid.downbeat + top * beat, ...grid.beats && { first: (grid.first! + top) % BAR } } : grid
 }
 // The parts with their borders on the bars of the song.
 export function songParts(song: LibrarySong | undefined): Part[] {
@@ -136,6 +161,11 @@ function downbeatAfter(song: LibrarySong | undefined, grid: Grid, from: number) 
   const beat = 60 / grid.bpm, bar = beat * BAR
   let found = grid.downbeat + Math.ceil((from - grid.downbeat) / bar - 1e-6) * bar
   if (grid.steady) return found
+  if (grid.beats) {
+    const { beats, first = 0 } = grid, last = first + Math.floor((beats.length - 1 - first) / BAR) * BAR
+    for (let i = first; i <= last; i += BAR) if (beats[i] >= from - 0.02) { const early = i === first ? Math.floor((beats[i] - from) / bar + 0.02) : 0; return beats[i] - early * bar }
+    return beats[last] + Math.ceil((from - beats[last]) / bar - 1e-6) * bar
+  }
   const near = (song?.analysis?.result?.beats ?? []).filter(value => value >= from - beat / 2 && value < from + beat * 16), local = wave(near, grid.bpm)
   if (near.length < 6 || local.size < 0.7) return found
   found = local.phase + Math.round((found - local.phase) / beat) * beat
@@ -186,6 +216,10 @@ export function songSection(project: Project, track: Track, song: LibrarySong, d
   section.start = songGrid(song) ? onBar(project, track, song, section, Math.max(0, at)) : Math.max(0, at)
   return section
 }
+export function newTrack(song: LibrarySong, color: number): Track {
+  const grid = songGrid(song)
+  return { ...newChannel(), id: newId(), songId: song.id, color, open: false, stems: perStem(newChannel), sections: [], sync: !!grid, tempo: grid?.bpm ?? null, auto: true, semitones: 0 }
+}
 export function addSong(project: Project, song: LibrarySong, duration: number, at: number): Track {
   const grid = songGrid(song)
   if (!project.tracks.length) { project.bpm = null; project.key = null }
@@ -195,8 +229,7 @@ export function addSong(project: Project, song: LibrarySong, duration: number, a
   const same = project.tracks.find(track => track.songId === song.id)
   let color = same?.color ?? 0
   if (!same) while (used.has(color)) color++
-  const track: Track = { ...newChannel(), id: newId(), songId: song.id, color, open: false, stems: perStem(newChannel), sections: [],
-    sync: !!grid, tempo: grid?.bpm ?? null, auto: true, semitones: 0 }
+  const track = newTrack(song, color)
   track.sections.push(songSection(project, track, song, duration, at))
   project.tracks.push(track)
   return track
@@ -277,6 +310,7 @@ export function splitAt(project: Project, track: Track, beat: number, stem?: Ste
   const middle = section.a + toSeconds(project, beat - section.start) * speed(project, track)
   const right: Section = { ...section, id: newId(), start: beat, a: middle, on: { ...section.on } }
   section.b = middle
+  delete section.out
   track.sections.push(right)
   return right
 }
@@ -285,7 +319,9 @@ function crop(project: Project, track: Track, section: Section, from: number, to
   const end = sectionEnd(project, track, section), start = Math.max(section.start, from), stop = Math.min(end, to), rate = speed(project, track)
   if (stop - start < 1e-4) return null
   const a = section.a + toSeconds(project, start - section.start) * rate
-  return { ...section, on: { ...section.on }, start, a, b: stop === end ? section.b : a + toSeconds(project, stop - start) * rate }
+  const piece = { ...section, on: { ...section.on }, start, a, b: stop === end ? section.b : a + toSeconds(project, stop - start) * rate }
+  if (stop !== end) delete piece.out
+  return piece
 }
 const overlaps = (project: Project, track: Track, section: Section, from: number, to: number) =>
   section.start < to - 1e-6 && sectionEnd(project, track, section) > from + 1e-6
@@ -439,14 +475,15 @@ export function audible(project: Project, track: Track, stem: StemKey) {
 export const channelGain = (project: Project, track: Track, stem: StemKey) =>
   audible(project, track, stem) ? track.volume * track.stems[stem].volume : 0
 
-export type Run = { start: number, a: number, b: number }
+export type Run = { start: number, a: number, b: number, out?: number }
 // Neighbouring sections that continue each other play as one piece, so a cut alone is never heard.
 export function runs(project: Project, track: Track, stem: StemKey): Run[] {
   const result: Run[] = [], rate = speed(project, track)
   for (const section of stemPieces(project, track, stem)) {
     const start = toSeconds(project, section.start), last = result.at(-1)
-    if (last && Math.abs(last.start + (last.b - last.a) / rate - start) < 1e-4 && Math.abs(last.b - section.a) < 1e-4) last.b = section.b
+    if (last && Math.abs(last.start + (last.b - last.a) / rate - start) < 1e-4 && Math.abs(last.b - section.a) < 1e-4) { last.b = section.b; delete last.out }
     else result.push({ start, a: section.a, b: section.b })
+    if (section.out) result.at(-1)!.out = toSeconds(project, section.out)
   }
   return result
 }

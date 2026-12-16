@@ -1,8 +1,10 @@
 import './studio.css'
 import { KEY_VERSION } from '../analysis'
 import { checkDuplicates, saveJob, SaveError, separate, SONG_EXTENSIONS, type PendingSave } from '../separate'
-import { analyzeSong, correctBpm, correctKey, findParts, loadLibrary, loadPeaks, loadProjects, loadTake, renamePart, renameSong, updateKey, saveProjects, trashSong, type Peaks, type Store } from './api'
+import { analyzeSong, correctBpm, correctKey, findParts, giveParts, loadLibrary, loadPeaks, loadProjects, loadTake, renamePart, renameSong, updateKey, saveProjects, trashSong, type Peaks, type Store } from './api'
 import { Engine } from './engine'
+import { mashScreen } from './mash-screen'
+import { canPlay, canSing } from './mashup'
 import { addSong, ALL, audible, BAR, clear, copyTargets, duplicateSection, findSection, fitSemitones, followKey, freeStart, INSTRUMENTAL, keyLabel, keyName, KEYS, keysFit, magnet, measuredKeys, measureGrid, MIN_BEATS, mixBpm, newId, newProject,
   PART_KINDS, PART_LABEL, pasteClips, projectEnd, refreshTracks, removeTargets, sectionBeats, sectionEnd, semitones, setMixTempo, setSync, shiftKey, shiftMany, songGrid, songKey, songParts, songSection, speed, splitAt, stemPieces, STEM_LABEL, stemOf, STEMS, tempoRatio,
   toBeats, unsureKey, toSeconds, VOCALS, type Channel, type Clipboard, type LibrarySong, type Part, type Project, type Section, type StemKey, type Stems, type Target, type Track } from './model'
@@ -19,6 +21,7 @@ const PAUSE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColo
 
 $('#app').innerHTML = `
  <header id="top">
+  <span class="seg" id="screen" role="group" aria-label="Screen"><button data-v="mash" disabled>Make mashup</button><button data-v="edit" disabled>Edit</button></span>
   <button id="proj" title="Projects: new, open, duplicate, rename"></button><span class="saved" id="saved" role="status"></span>
   <button class="ico" id="undo" title="Undo (Cmd+Z)" aria-label="Undo"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3 3 6l3 3M3.4 6H10a3.5 3.5 0 0 1 0 7H7"/></svg></button>
   <button class="ico" id="redo" title="Redo (Shift+Cmd+Z)" aria-label="Redo"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m10 3 3 3-3 3M12.6 6H6a3.5 3.5 0 0 0 0 7h3"/></svg></button>
@@ -45,7 +48,8 @@ $('#app').innerHTML = `
   <div id="rule"><canvas></canvas></div>
   <div id="rows"></div>
  </main>
- <section id="mix" class="card" aria-label="Selection"></section>`
+ <section id="mix" class="card" aria-label="Selection"></section>
+ <section id="mash" class="card" aria-label="Make a mashup"></section>`
 document.body.append(make('<div id="pop"></div>'), make('<div id="toast" role="status"></div>'), make('<div id="over">Drop to add songs</div>'))
 
 /* ---------- state ---------- */
@@ -62,6 +66,9 @@ const analyzing = new Map<string, string>()
 const waves = new Map<string, Wave>()
 const view = { zoom: 2, x: 0, width: 0, snap: 1, beat: 0, section: null as string | null, row: '', more: [] as Pick[], range: null as Range | null, hold: false, query: '', showEmpty: false, fit: true }
 const song = (id: string) => library.find(item => item.id === id)
+// The simple screen plays its own mix, so the one on the Edit screen stays as it was.
+let simple = false
+const heard = () => simple ? mash.project() ?? newProject('Empty') : project
 const engine = new Engine(song, loadTake)
 engine.onLoad = () => drawStatus()
 engine.onError = text => toast(text)
@@ -111,6 +118,7 @@ async function flush(): Promise<boolean> {
   saving = (async () => {
     try {
       store.active = project.id
+      store.screen = simple ? 'mash' : 'edit'
       store.revision = (await saveProjects(store)).revision
       if (!dirty) drawSaved('Saved')
       return true
@@ -140,7 +148,7 @@ function commit(before: string) {
   if (undo.length > 300) undo.shift()
   redo = []
   queueSave()
-  engine.update(project)
+  engine.update(heard())
   return true
 }
 // Song tempos live in the library. This brings the open mix in line with them.
@@ -148,7 +156,7 @@ function followLibrary() {
   const before = state()
   refreshTracks(project, song)
   if (before !== state()) queueSave()
-  engine.update(project)
+  engine.update(heard())
 }
 function change(work: () => void) { const before = state(); work(); commit(before); draw() }
 function travel(from: string[], to: string[]) {
@@ -157,6 +165,15 @@ function travel(from: string[], to: string[]) {
   Object.assign(project, JSON.parse(from.pop()!))
   queueSave()
   followLibrary()
+  draw()
+}
+function showScreen(next: boolean) {
+  if (simple !== next) { engine.pause(); engine.seek(next ? 0 : toSeconds(project, view.beat)) }
+  simple = next
+  $('#app').classList.toggle('simple', simple)
+  document.querySelectorAll<HTMLElement>('#screen button').forEach(button => { const on = (button.dataset.v === 'mash') === simple; button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on)) })
+  if (simple) mash.open()
+  engine.update(heard())
   draw()
 }
 function openProject(next: Project) {
@@ -201,7 +218,7 @@ function renewKey(item: LibrarySong) {
       // A mix that took its key from this song keeps following it. Songs with AUTO on move to the corrected key.
       for (const entry of store.projects) followKey(entry, song, item.id, before)
       queueSave()
-      engine.update(project)
+      engine.update(heard())
       if (after) toast(`${item.name} is in ${keyName(after)}${before ? ', not ' + keyName(before) : ''}. Keys are now measured better.`)
     }
     draw()
@@ -218,8 +235,9 @@ function lookForParts(item: LibrarySong) {
   analysisQueue = analysisQueue.then(async () => {
     if (!song(item.id)) return
     try {
-      const parts = await findParts(item.id), now = song(item.id)
-      if (now && parts.length) now.parts = parts
+      const found = await findParts(item.id), now = song(item.id)
+      if (now) giveParts(now, found)
+      followLibrary()   // the beats can place the tempo of the song more exactly
     } catch (error) { toast(item.name + ': ' + message(error)) }
   }).catch(() => {}).then(() => { listening.delete(item.id); draw() })
 }
@@ -321,13 +339,16 @@ function drawList() {
   for (const item of library) {
     const change = fitOf(item)
     if (query && !(item.name + ' ' + (item.artist ?? '')).toLowerCase().includes(query)) continue
-    const grid = songGrid(item), key = songKey(item), used = project.tracks.find(track => track.songId === item.id), busy = analyzing.get(item.id)
+    const grid = songGrid(item), key = songKey(item), used = simple ? undefined : project.tracks.find(track => track.songId === item.id), busy = analyzing.get(item.id)
     const card = make(`<div class="song" draggable="true" style="--k:${used ? colorOf(used) : '#85858f'}"><div class="r"><div class="cov">${esc(initials(item.name))}</div><div class="nm"><b title="${esc(item.name)}">${esc(item.name)}</b><span>${esc(item.artist || 'Unknown artist')}</span></div><button class="chev" aria-label="More options for ${esc(item.name)}" title="Fix BPM or key, rename, delete">•••</button></div>
-      <div class="m num">${busy ? busy : grid ? `<b style="color:var(--${doubtful(item) ? 'yellow' : 'text'})">${grid.bpm.toFixed(1)}</b> BPM` : '<span class="warn">Tempo unknown</span>'}${key && !busy ? ` <button class="pill ${unsureKey(item) ? 'unsure' : project.tracks.length && project.key && keysFit(key, project.key) ? 'ok' : ''}" title="${unsureKey(item) ? `Maybe ${measuredKeys(item).slice(0, 3).map(keyName).join(', or ')}. The program is not sure, so check it by ear. ` : ''}Click to fix the key.">${keyName(key)}</button>` : ''}<span class="fit" ${change ? `title="${change.title}"${change.big ? ' style="color:var(--yellow)"' : ''}` : ''}>${change ? change.text : item.duration ? Math.floor(item.duration / 60) + ':' + String(Math.floor(item.duration % 60)).padStart(2, '0') : ''}</span></div>
-      ${listening.has(item.id) && !busy ? '<div class="mini wait">Finding the parts of the song…</div>' : item.parts ? `<div class="mini" title="${esc(songParts(item).map(part => PART_LABEL[part.kind]).join(', '))}">${songParts(item).map(part => `<i class="k-${part.kind}" style="flex:${(part.end - part.start).toFixed(1)}"></i>`).join('')}</div>` : ''}<div class="acts"><button class="plus">${used ? 'Add again' : 'Add to mix'}</button></div></div>`)
+      <div class="m num">${busy ? busy : grid ? `<b style="color:var(--${doubtful(item) ? 'yellow' : 'text'})">${grid.bpm.toFixed(1)}</b> BPM` : '<span class="warn">Tempo unknown</span>'}${key && !busy ? ` <button class="pill ${unsureKey(item) ? 'unsure' : !simple && project.tracks.length && project.key && keysFit(key, project.key) ? 'ok' : ''}" title="${unsureKey(item) ? `Maybe ${measuredKeys(item).slice(0, 3).map(keyName).join(', or ')}. The program is not sure, so check it by ear. ` : ''}Click to fix the key.">${keyName(key)}</button>` : ''}<span class="fit" ${change ? `title="${change.title}"${change.big ? ' style="color:var(--yellow)"' : ''}` : ''}>${change ? change.text : item.duration ? Math.floor(item.duration / 60) + ':' + String(Math.floor(item.duration % 60)).padStart(2, '0') : ''}</span></div>
+      ${listening.has(item.id) && !busy ? '<div class="mini wait">Finding the parts of the song…</div>' : item.parts ? `<div class="mini" title="${esc(songParts(item).map(part => PART_LABEL[part.kind]).join(', '))}">${songParts(item).map(part => `<i class="k-${part.kind}" style="flex:${(part.end - part.start).toFixed(1)}"></i>`).join('')}</div>` : ''}<div class="acts">${simple ? `<button class="sing ${mash.roleOf(item.id).includes('vocals') ? 'on' : ''}" ${canSing(item) ? '' : 'disabled'}>Use vocals</button><button class="band ${mash.roleOf(item.id).includes('music') ? 'on' : ''}" ${canPlay(item) ? '' : 'disabled'}>Use music</button>` : `<button class="plus">${used ? 'Add again' : 'Add to mix'}</button>`}</div></div>`)
     card.ondragstart = event => { dragged = item.id; card.classList.add('drag'); event.dataTransfer!.setData('text/plain', item.id); event.dataTransfer!.effectAllowed = 'copy' }
     card.ondragend = () => { dragged = null; card.classList.remove('drag'); $('#ghost').style.display = 'none' }
-    within(card, '.plus').onclick = () => place(item, project.tracks.length ? Math.round(view.beat / BAR) * BAR : 0)
+    if (simple) {
+      within(card, '.sing').onclick = () => mash.choose('vocals', mash.roleOf(item.id).includes('vocals') ? null : item.id)
+      within(card, '.band').onclick = () => mash.choose('music', mash.roleOf(item.id).includes('music') ? null : item.id)
+    } else within(card, '.plus').onclick = () => place(item, project.tracks.length ? Math.round(view.beat / BAR) * BAR : 0)
     card.querySelector<HTMLElement>('.pill')?.addEventListener('click', event => pickSongKey(event.currentTarget as HTMLElement, item))
     within(card, '.chev').onclick = event => songMenu(event.currentTarget as HTMLElement, item)
     list.append(card)
@@ -338,7 +359,7 @@ function drawList() {
 // How much a song has to change to fit the open mix.
 function fitOf(item: LibrarySong) {
   const grid = songGrid(item)
-  if (!project.tracks.length || !grid || analyzing.has(item.id)) return null
+  if (simple || !project.tracks.length || !grid || analyzing.has(item.id)) return null
   const percent = (tempoRatio(grid.bpm, mixBpm(project)) - 1) * 100, steps = fitSemitones(songKey(item), project.key), big = Math.abs(percent) > 8 || Math.abs(steps) > 3
   return { big, title: big ? 'A big change, it may sound unnatural' : 'How much this song changes to fit the mix',
     text: (Math.abs(percent) < 0.05 ? 'same tempo' : (percent > 0 ? '+' : '−') + Math.abs(percent).toFixed(1) + ' %') + (steps ? ', key ' + signed(steps) : '') }
@@ -404,7 +425,7 @@ function bindChannel(row: HTMLElement, channel: Channel) {
   const slider = within<HTMLInputElement>(row, 'input')
   let before = state()
   slider.onpointerdown = slider.onkeydown = () => { before = state() }
-  slider.oninput = () => { channel.volume = Number(slider.value) / 80; engine.update(project); paint() }
+  slider.oninput = () => { channel.volume = Number(slider.value) / 80; engine.update(heard()); paint() }
   slider.onchange = () => { commit(before); draw() }
   slider.ondblclick = () => change(() => { channel.volume = 1 })
 }
@@ -736,6 +757,12 @@ function zoomTo(value: number, anchor = Math.max(0, Math.min(view.width, view.be
   layout()
 }
 function drawHead() {
+  if (simple) {
+    const mix = heard(), beat = toBeats(mix, engine.seconds), clock = (seconds: number) => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0')
+    within($('#pos'), 'b').textContent = bar(beat) + '.' + (Math.floor((beat + 1e-6) % BAR) + 1)
+    within($('#pos'), 'span').textContent = clock(engine.seconds) + ' / ' + clock(toSeconds(mix, projectEnd(mix)))
+    return mash.head()
+  }
   const x = view.beat * view.zoom - view.x, head = $('#head'), side = $('#rule').offsetLeft - $('#rows').offsetLeft
   head.style.display = x < 0 || x > view.width ? 'none' : 'block'
   head.style.left = side + x + 'px'
@@ -824,23 +851,35 @@ function drawPlay() {
   button.classList.toggle('wait', starting)
   button.setAttribute('aria-label', engine.playing ? 'Pause' : 'Play')
 }
-function draw() { drawTools(); drawList(); drawRows(); drawMix(); drawPlay(); layout() }
+function draw() {
+  drawList()
+  if (simple) { mash.draw(); drawPlay(); drawHead(); return }
+  drawTools(); drawRows(); drawMix(); drawPlay(); layout()
+}
 
 /* ---------- actions ---------- */
 async function togglePlay() {
-  if (engine.playing) { engine.pause(); view.beat = toBeats(project, engine.seconds); drawPlay(); drawHead(); return }
+  if (engine.playing) { engine.pause(); if (simple) mash.draw(); else view.beat = toBeats(project, engine.seconds); drawPlay(); drawHead(); return }
   if (starting) return
-  if (!project.tracks.length) return toast('Add a song first')
+  if (!heard().tracks.length) return toast(simple ? 'Make a mashup first' : 'Add a song first')
   starting = true
   drawPlay()
-  try { await engine.play(project) } catch (error) { toast(message(error)) }
+  if (simple) mash.draw()
+  try { await engine.play(heard()) } catch (error) { toast(message(error)) }
   starting = false
   drawPlay()
+  if (simple) mash.draw()
   requestAnimationFrame(tick)
 }
 function tick() {
   drawMeter()
   if (!engine.playing) { if (held.some(value => value > 0.001)) requestAnimationFrame(tick); return }
+  if (simple) {
+    if (engine.seconds >= toSeconds(heard(), projectEnd(heard()))) { engine.pause(); engine.seek(0); mash.draw(); drawPlay() }
+    drawHead()
+    requestAnimationFrame(tick)
+    return
+  }
   view.beat = toBeats(project, engine.seconds)
   if (view.beat >= projectEnd(project)) { engine.pause(); view.beat = projectEnd(project); drawPlay() }
   const x = view.beat * view.zoom - view.x
@@ -931,7 +970,7 @@ function nudge(direction: number, unit: 'ms' | 'beat') {
   const before = state(), moved = shiftMany(project, moving, direction * (unit === 'beat' ? 1 : toBeats(project, 0.01)))
   if (Math.abs(moved) < 1e-9) return toast(direction < 0 && moving.some(item => item.section.start < 1e-6) ? 'This is already at the start of the mix' : 'Another section is in the way')
   if (nudging === null) commit(before)
-  else engine.update(project)
+  else engine.update(heard())
   layout()
   drawTools()
 }
@@ -1019,9 +1058,9 @@ function pickKey(at: HTMLElement, title: string, current: string | null, text: s
   box.querySelectorAll<HTMLElement>('[data-key]').forEach(button => { button.onclick = () => { closePop(); done(button.dataset.key || null) } })
 }
 function pickSongKey(at: HTMLElement, item: LibrarySong) {
-  const current = songKey(item), heard = measuredKeys(item), typed = item.analysis?.manualKey !== undefined
-  pickKey(at, 'Real key of ' + item.name, current, `Choose the key the song is really in. This does not change its sound.${heard.length > 1 ? (unsureKey(item) ? ' The program is not sure. It heard ' : ' The program heard ') + keyName(heard[0]) + ', then ' + heard.slice(1).map(keyName).join(', ') + '.' : ''}`,
-    typed && heard.length ? `<button class="it" data-key="">Use the measured key<span class="k">${keyName(heard[0])}</span></button>` : '', async key => {
+  const current = songKey(item), found = measuredKeys(item), typed = item.analysis?.manualKey !== undefined
+  pickKey(at, 'Real key of ' + item.name, current, `Choose the key the song is really in. This does not change its sound.${found.length > 1 ? (unsureKey(item) ? ' The program is not sure. It heard ' : ' The program heard ') + keyName(found[0]) + ', then ' + found.slice(1).map(keyName).join(', ') + '.' : ''}`,
+    typed && found.length ? `<button class="it" data-key="">Use the measured key<span class="k">${keyName(found[0])}</span></button>` : '', async key => {
       try {
         await correctKey(item.id, key && keyLabel(key))
         library = await loadLibrary()
@@ -1029,7 +1068,7 @@ function pickSongKey(at: HTMLElement, item: LibrarySong) {
         change(() => followKey(project, song, item.id, current))
         queueSave()
         // The shift of this song can change even when the mix itself does not.
-        engine.update(project)
+        engine.update(heard())
         draw()
         toast(`${item.name} is now in ${keyName(songKey(song(item.id)) ?? '')}`)
       } catch (error) { toast(message(error)) }
@@ -1101,7 +1140,8 @@ $<HTMLInputElement>('#file').accept = SONG_EXTENSIONS.map(extension => '.' + ext
 $('#file').onchange = event => { const input = event.currentTarget as HTMLInputElement; addFiles([...input.files ?? []]); input.value = '' }
 $<HTMLInputElement>('#q').oninput = event => { view.query = (event.currentTarget as HTMLInputElement).value; drawList() }
 $('#play').onclick = () => void togglePlay()
-$('#home').onclick = () => { view.beat = 0; view.x = 0; engine.seek(0); layout() }
+$('#home').onclick = () => { engine.seek(0); if (simple) return drawHead(); view.beat = 0; view.x = 0; layout() }
+document.querySelectorAll<HTMLElement>('#screen button').forEach(button => { button.onclick = () => { if ((button.dataset.v === 'mash') === simple) return; showScreen(!simple); queueSave() } })
 $('#undo').onclick = () => travel(undo, redo)
 $('#redo').onclick = () => travel(redo, undo)
 $('#cut').onclick = cut
@@ -1125,6 +1165,12 @@ $('#rule').onmousedown = event => {
 addEventListener('keydown', event => {
   if ((event.target as Element).matches('input:not([type=range])')) { if (event.key === 'Escape') closePop(); return }
   const key = event.key.toLowerCase(), command = event.metaKey || event.ctrlKey
+  if (simple) {
+    if (key === ' ' && !command && !event.altKey) { event.preventDefault(); (document.activeElement as HTMLElement | null)?.blur(); if (!event.repeat) void togglePlay() }
+    else if (key === 'home') $('#home').click()
+    else if (key === 'escape') closePop()
+    return
+  }
   if (command && key === 'z') { event.preventDefault(); runEdit(event.shiftKey ? 'redo' : 'undo'); return }
   if (command && !event.shiftKey && (key === 'c' || key === 'x' || key === 'v')) {
     event.preventDefault()
@@ -1153,6 +1199,7 @@ function runEdit(name: keyof typeof edits) {
 // The Edit menu of the app calls this. False means a text field is in use and the usual command should run.
 ;(window as unknown as { studioEdit: (name: keyof typeof edits) => boolean }).studioEdit = name => {
   if (document.activeElement?.matches('input:not([type=range])')) return false
+  if (simple) return true
   // A shortcut can arrive both from the keyboard and from the menu. It runs once.
   if (performance.now() - typed > 100) edits[name]()
   return true
@@ -1160,7 +1207,7 @@ function runEdit(name: keyof typeof edits) {
 const settle = () => { if (nudging === null) return; const before = nudging; nudging = null; if (commit(before)) { drawTools(); drawMix() } }
 addEventListener('keyup', event => { if (event.key.startsWith('Arrow')) settle() })
 addEventListener('blur', settle)
-addEventListener('resize', layout)
+addEventListener('resize', () => { if (simple) mash.head(); else layout() })
 
 /* ---------- start ---------- */
 async function start() {
@@ -1172,7 +1219,25 @@ async function start() {
   select(project.tracks[0]?.id ?? '')
   await refresh()
   if (!dirty && !saving) drawSaved(saved ? 'Saved' : '')
-  engine.update(project)
+  // A new user starts with the simple screen. Whoever has a mix finds it as it was left.
+  showScreen(store.screen ? store.screen === 'mash' : !project.tracks.length)
+  document.querySelectorAll<HTMLButtonElement>('#screen button').forEach(button => { button.disabled = false })
+  engine.update(heard())
 }
+const mash = mashScreen($('#mash'), {
+  song, library: () => library, store: () => store, save: queueSave, draw, toast, pop, closePop, dragged: () => dragged, doubtful,
+  waiting: id => analyzing.get(id) ?? (listening.has(id) ? 'Finding the parts of the song' : ''),
+  play: restart => { if (restart) engine.seek(0); if (!engine.playing) void togglePlay() }, stop: () => { if (engine.playing) engine.pause() }, playing: () => engine.playing, preparing: () => starting,
+  seek: seconds => { engine.seek(seconds); drawHead() }, update: () => engine.update(heard()),
+  useMeasured: async id => { try { await correctBpm(id, null); library = await loadLibrary(); followLibrary(); draw() } catch (error) { toast(message(error)) } },
+  edit: (version, name) => {
+    const copy = { ...structuredClone(version), id: newId(), name: freeName(name.slice(0, 200)) }
+    store.projects.unshift(copy)
+    simple = false
+    openProject(copy)
+    showScreen(false)
+  },
+})
+mash.follow(() => engine.seconds)
 draw()
 start().catch(error => { drawSaved('Not opened', true); $('#rows').prepend(make(`<div id="welcome"><b>The studio could not open</b>${esc(message(error))}</div>`)) })
