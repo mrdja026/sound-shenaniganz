@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ChevronDown, Music2, SlidersHorizontal } from 'lucide-react'
 import { LibraryImport } from './LibraryImport'
 import { effectiveBpm, effectiveKey, KEY_OPTIONS, keyByLabel, requestSongAnalysis, type SongAnalysis } from './analysis'
 
@@ -25,6 +26,7 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [selected, setSelected] = useState<Record<string, boolean>>({})
+  const [management, setManagement] = useState<Record<string, boolean>>({})
   const [editing, setEditing] = useState<string>()
   const [title, setTitle] = useState('')
   const [artist, setArtist] = useState('')
@@ -141,8 +143,8 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
     setRefresh(value => value + 1)
   }
   return <section className="library" aria-label="Library">
-    <div className="library-heading"><h2>Library</h2>
-      <input aria-label="Search library" placeholder="Search songs" value={query} onChange={e => setQuery(e.target.value)} />
+    <div className="library-heading"><div><span className="library-eyebrow">YOUR COLLECTION</span><h2>Stem library</h2><p>Choose a song, then add the stems you want to mix.</p></div>
+      <input aria-label="Search library" placeholder="Search songs or artists" value={query} onChange={e => setQuery(e.target.value)} />
     </div>
     <LibraryImport busy={busy} onSaved={() => setRefresh(value => value + 1)} />
     {error && <p role="alert">Library: {error}</p>}
@@ -150,10 +152,13 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
     {!error && !songs.length && <p>No songs in your library yet.</p>}
     {songs.filter(song => (song.name + ' ' + (song.artist ?? '')).toLowerCase().includes(query.toLowerCase())).map(song =>
       <details className="library-song" key={song.id}>
-        <summary>{song.name}{song.artist ? ' — ' + song.artist : ''} <small>{song.excluded ? 'Removed from library' : song.stems.filter(stem => !stem.excluded && !stem.missing).length + ' available stems'}{song.duration ? ' · ' + Math.floor(song.duration / 60) + ':' + String(Math.floor(song.duration % 60)).padStart(2, '0') : ''}</small></summary>
+        <summary><span className="library-song-icon"><Music2 size={18} aria-hidden="true" /></span><span className="library-song-title"><strong>{song.name}</strong>{song.artist && <span>{song.artist}</span>}</span><span className="library-song-meta">{song.excluded ? 'Removed' : song.stems.filter(stem => !stem.excluded && !stem.missing).length + ' available stems'}{song.duration ? ' · ' + Math.floor(song.duration / 60) + ':' + String(Math.floor(song.duration % 60)).padStart(2, '0') : ''}</span><ChevronDown className="library-chevron" size={18} aria-hidden="true" /></summary>
         {song.excluded ? <button aria-label={'Restore ' + song.name + ' to library'} onClick={() => void exclude('songs', song.id, false).catch(e => setError(String(e)))}>Restore song</button> : <>
+        <div className="library-song-body">
+        <div className="library-manage"><button type="button" className="library-manage-toggle" aria-expanded={!!management[song.id]} onClick={() => setManagement(previous => ({ ...previous, [song.id]: !previous[song.id] }))}><SlidersHorizontal size={14} aria-hidden="true" /> Manage song</button>{management[song.id] && <div className="library-manage-actions">
         <button aria-label={'Remove ' + song.name + ' from library'} onClick={() => void exclude('songs', song.id, true).catch(e => setError(String(e)))}>Remove song</button>
         <button aria-label={'Delete ' + song.name + ' from disk'} onClick={() => void deleteAudio('songs', song.id, song.name, [...song.stems, ...(song.unidentified ?? [])].filter(stem => !stem.excluded)).catch(e => setError(String(e)))}>Delete song audio</button>
+        </div>}</div>
         {song.analysisError ? <p role="alert">Could not read song for analysis: {song.analysisError} <button onClick={() => setRefresh(value => value + 1)}>Retry</button></p> : working === song.id || (song.fingerprint && (!song.analysis || song.analysis.fingerprint !== song.fingerprint)) ? <p role="status">Analyzing…</p> : song.analysis?.status === 'failed' ? <p role="alert">Analysis failed: {song.analysis.error} <button onClick={() => setSongs(items => items.map(item => item.id === song.id ? { ...item, analysis: { ...item.analysis!, fingerprint: '' } } : item))}>Retry analysis</button></p> : song.analysis?.result && <div className="library-analysis">
           <p>{effectiveBpm(song.analysis) === null ? 'BPM unknown' : effectiveBpm(song.analysis) + ' BPM'} · {effectiveKey(song.analysis)?.label ?? 'Key unknown'}</p>
           <small>Tempo confidence {Math.round(song.analysis.result.bpmConfidence * 100)}% · Key confidence {Math.round(song.analysis.result.keyConfidence * 100)}%{song.analysis.result.tempoFallback ? ' · tempo estimated without drums' : ''}</small>
@@ -171,18 +176,25 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
           <label>Artist <input maxLength={255} value={artist} onChange={event => setArtist(event.target.value)} /></label>
           <button type="submit">Save details</button><button type="button" onClick={() => setEditing(undefined)}>Cancel</button>
         </form> : <button onClick={() => { setEditing(song.id); setTitle(song.name); setArtist(song.artist ?? '') }}>Edit details</button>}
-        <div className="library-stems">{song.stems.map(stem => <div key={stem.id}>
+        <div className="library-stems-heading"><span>STEMS</span><small>Select the parts you want to add</small></div>
+        <div className="library-stems">{song.stems.map(stem => <div className="library-stem" key={stem.id}>
           {stem.excluded ? <button onClick={() => void exclude('stems', stem.id, false).catch(e => setError(String(e)))}>Restore {stem.name} to library</button> : <>
           <label><input type="checkbox" disabled={stem.missing} aria-label={'Select ' + stem.name} checked={!!selected[stem.id] && !stem.missing}
             onChange={e => setSelected(previous => ({ ...previous, [stem.id]: e.target.checked }))} /> {stem.changed ? 'Changed on disk: ' : stem.missing ? 'Missing: ' : ''}{stem.name}</label>
           {stem.changed && <p>{stem.contentHash ? 'Locate the original WAV or review a replacement. The existing file will be preserved.' : 'The original has no saved fingerprint; review any replacement carefully.'}</p>}
-          {<label> {stem.missing ? 'Locate WAV' : 'Replace WAV'} <input type="file" accept=".wav" aria-label={(stem.missing ? 'Relink ' : 'Replace ') + stem.name} onChange={event => {
+          {stem.missing && <label className="library-file-action">Locate WAV <input type="file" accept=".wav" aria-label={'Relink ' + stem.name} onChange={event => {
             const file = event.target.files?.[0]
             event.target.value = ''
             if (file) void relink(song, stem, file).catch(e => setError(e instanceof Error ? e.message : String(e)))
           }} /></label>}
+          <div className="library-stem-manage"><button type="button" className="library-stem-toggle" aria-label={'Manage ' + stem.name} aria-expanded={!!management[stem.id]} onClick={() => setManagement(previous => ({ ...previous, [stem.id]: !previous[stem.id] }))}>•••</button>{management[stem.id] && <div>
+          {!stem.missing && <label className="library-file-action">Replace WAV <input type="file" accept=".wav" aria-label={'Replace ' + stem.name} onChange={event => {
+            const file = event.target.files?.[0]; event.target.value = ''
+            if (file) void relink(song, stem, file).catch(e => setError(e instanceof Error ? e.message : String(e)))
+          }} /></label>}
           <button onClick={() => void exclude('stems', stem.id, true).catch(e => setError(String(e)))}>Remove {stem.name} from library</button>
           {!stem.missing && <button aria-label={'Delete ' + stem.name + ' from disk'} onClick={() => void deleteAudio('stems', stem.id, stem.name, [stem]).catch(e => setError(String(e)))}>Delete audio</button>}
+          </div>}</div>
           </>}
         </div>)}</div>
         {(song.unidentified ?? []).map(stem => <div key={stem.id}>
@@ -215,6 +227,7 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
             onClick={() => void add(song, song.stems.filter(stem => selected[stem.id] && !stem.missing && !stem.excluded))}>Add selected</button>
           <button disabled={busy || !song.stems.some(stem => !stem.missing && !stem.excluded)} aria-label={'Add all stems from ' + song.name}
             onClick={() => void add(song, song.stems.filter(stem => !stem.missing && !stem.excluded))}>Add all</button>
+        </div>
         </div>
         </>}
       </details>)}

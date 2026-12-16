@@ -2,6 +2,14 @@
 
 Snapshot: 2026-12-15. This is a handoff for a fresh session in this same repository. Recheck live Git and GitHub state before acting; this document is not a substitute for the issues or source code.
 
+## Later update: #23 branch and deferred review
+
+- The user has moved the unfinished #23 work to branch `feat/BigUpdate`, commit `dcc5398` (`Big big update - SLOP`), and explicitly said that this work and its outstanding review findings will be reviewed later. Do not resume that review or assume #23 is complete unless the user asks. The branch had a clean working tree when checked, before this scratchpad update.
+- The commit includes the #23 implementation changes, `CONTEXT.md`, the `.scratch/` drafts and this scratchpad. The older statements below that those files are uncommitted describe the earlier snapshot and no longer apply to this branch.
+- The #23 review found a deletion race: another process can replace a file between the final hash check and deletion. Older missing entries without a saved audio hash also cannot be safely relinked by the current implementation; different or shorter replacements require workspace recovery handling. Preserve these findings for the later review and do not present #23 as finished.
+- Automated verification before the final small scanner fix: full suite **78 passed, 1 opt-in GPU test skipped**, and production build passed. After that fix, typechecking and **24 targeted library tests** passed; the full suite was not rerun. Manual UI and listening verification were not performed.
+- At the last check, local `main` remained at `86bbb37`, three commits ahead of `origin/main`; `feat/BigUpdate` was one commit ahead of local `main`. Recheck Git and the tracker rather than relying on this snapshot.
+
 ## Goal and user preferences
 
 The user wants a simple, clean mashup application: take a vocal passage from one song, drums from another and guitar from a third, arrange them independently, match them musically and export the result. Avoid turning the app into a full DAW. The user explicitly declined a prototype and wants production implementation, with a full sweep/review later. Avoid repeated confirmations for already authorized work; continue until the requested work is done, and report honestly if a real blocker prevents it. Do not use Docker.
