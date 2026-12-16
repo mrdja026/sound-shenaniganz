@@ -132,7 +132,7 @@ async function postAnalysis(mode: 'tempo' | 'key', body: Blob, fallback = false)
   return data
 }
 
-export async function requestSongAnalysis(stems: Stem[]): Promise<DetectedAnalysis> {
+export async function requestSongAnalysis(stems: Pick<Stem, 'sound' | 'buffer'>[]): Promise<DetectedAnalysis> {
   if (!stems.length) throw new Error('No stems to analyze.')
   const drums = stems.filter(stem => stem.sound.toLowerCase() === 'drums')
   const pitched = stems.filter(stem => stem.sound.toLowerCase() !== 'drums')

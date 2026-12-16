@@ -1,4 +1,23 @@
 import { expect, test } from '@playwright/test'
+
+test('exports a selected source passage at its timeline position', async ({ page }) => {
+  await page.goto('/')
+  const samples = await page.evaluate(async () => {
+    const url = '/export.ts'
+    const { renderMix }: typeof import('../app/export') = await import(url)
+    const context = new OfflineAudioContext(2, 4000, 8000)
+    const buffer = context.createBuffer(1, 4000, 8000)
+    buffer.getChannelData(0).fill(0.5, 800, 2400)
+    const wav = await renderMix([{ buffer, song: { offset: 0 }, volume: 1, muted: false, solo: false,
+      clip: { sourceStart: 0.1, sourceEnd: 0.3, start: 0.2 } }], 8000)
+    const view = new DataView(await wav.arrayBuffer())
+    return { frames: (view.byteLength - 44) / 8, before: view.getFloat32(44 + 800 * 8, true),
+      during: view.getFloat32(44 + 2400 * 8, true) }
+  })
+  expect(samples.frames).toBe(3200)
+  expect(samples.before).toBe(0)
+  expect(samples.during).toBeCloseTo(0.5)
+})
 import { wave } from './wave'
 
 test('WAV export honors offsets, volume and solo and preserves over-range samples', async ({ page }) => {

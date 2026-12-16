@@ -1,13 +1,13 @@
 import { level, type Mix } from './transport'
 
-export type ExportStem = Mix & { buffer: AudioBuffer, song: { offset: number } }
+export type ExportStem = Mix & { buffer: AudioBuffer, song: { offset: number }, clip?: { sourceStart: number, sourceEnd: number, start: number } }
 
 export async function renderMix(stems: ExportStem[], sampleRate: number) {
   const soloing = stems.some(stem => stem.solo)
   const audible = stems.map(stem => ({ stem, gain: level(stem, soloing) })).filter(item => item.gain > 0)
   if (!audible.length) throw new Error('No audible stems to export.')
   const frames = Math.max(...audible.map(({ stem }) =>
-    Math.round(stem.song.offset * sampleRate) + Math.ceil(stem.buffer.duration * sampleRate - 1e-8)))
+    Math.round((stem.clip?.start ?? stem.song.offset) * sampleRate) + Math.ceil((stem.clip ? stem.clip.sourceEnd - stem.clip.sourceStart : stem.buffer.duration) * sampleRate - 1e-8)))
   if (!Number.isSafeInteger(frames) || frames * 8 > 0xffffffff - 36) throw new Error('Mix is too long for WAV export.')
   const context = new OfflineAudioContext(2, frames, sampleRate)
   for (const { stem, gain } of audible) {
@@ -16,7 +16,16 @@ export async function renderMix(stems: ExportStem[], sampleRate: number) {
     const volume = context.createGain()
     volume.gain.value = gain
     source.connect(volume).connect(context.destination)
-    source.start(stem.song.offset)
+    if (stem.clip) {
+      const { start, sourceStart, sourceEnd } = stem.clip
+      const duration = sourceEnd - sourceStart
+      const fade = Math.min(0.005, duration / 2)
+      volume.gain.setValueAtTime(0, start)
+      volume.gain.linearRampToValueAtTime(gain, start + fade)
+      volume.gain.setValueAtTime(gain, start + duration - fade)
+      volume.gain.linearRampToValueAtTime(0, start + duration)
+      source.start(start, sourceStart, duration)
+    } else source.start(stem.song.offset)
   }
   const rendered = await context.startRendering()
   const bytes = new ArrayBuffer(44 + frames * 8)

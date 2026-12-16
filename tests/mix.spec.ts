@@ -70,7 +70,7 @@ test('folder and loose stems can share a song, with controls preserved across im
   await page.getByLabel('Sound group').fill('Guitar')
   await page.getByRole('button', { name: 'Apply' }).click()
   await expect(page.getByRole('button', { name: 'Assign Blue lead.wav' })).toBeVisible()
-  await expect(page.getByText('Guitar', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Timeline' }).getByText('Guitar', { exact: true })).toBeVisible()
   const solo = page.getByRole('button', { name: 'Solo Song 2 bass.wav' })
   await solo.click()
   await page.getByRole('button', { name: 'Solo Blue lead.wav' }).click()

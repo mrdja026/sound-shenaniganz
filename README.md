@@ -72,7 +72,17 @@ If setup fails, check [the validated model and hardware notes](docs/separation-m
 
 The first run downloads model weights and can take longer. Keep the app open while it processes. You can also import an existing WAV folder with **Add folder**, or add individual WAV files with **Add stems**.
 
-The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library remains available after restart while the timeline starts empty. Edit a song's title and artist from its library entry.
+The Library section also discovers existing stems in one folder per song under the project-root `library/` directory (or `Documents/Sound Shenaniganz/library` in the installed desktop app). Recognized files are `vocals.wav`, `drums.wav`, `bass.wav`, `guitar.wav`, `piano.wav`, and `other.wav`. Search and expand a song to add all or selected stems; the library and most recent workspace remain available after restart. Edit a song's title and artist from its library entry.
+
+The library analyzes each song using all available stems, even before any are added to the timeline. Expand a song to see its BPM, key, confidence and any failure, or to retry analysis and save corrections. Unidentified stems are included as pitched audio until you identify them; tempo without a recognized drum stem is a lower-confidence fallback. Adding only selected stems carries the whole-song analysis into matching. Corrections survive restarts and reanalysis; changing the files or their stem types triggers a fresh analysis when the library is scanned. Analysis is an estimate, so check the results by ear.
+
+Missing stems remain listed in the library. Use **Locate WAV** to restore audio while retaining the stem's identity. Before accepting different audio, the app shows its identity, duration and affected workspaces and asks for confirmation. Existing changed files are preserved. **Remove** excludes a song or stem from scans without deleting its files; use **Restore** on the library entry to include it again. **Delete audio** is a separate, confirmed action that removes selected library files and may make saved workspaces unavailable. Failures are reported in the library.
+
+## Save a workspace
+
+The app creates an Untitled workspace and autosaves changes every 10 seconds. Use **Save workspace** to save immediately, **Save as** to create an independent copy, or **New workspace** and the workspace selector to switch mixes. The most recently selected workspace reopens on launch. Workspaces use a versioned JSON file in the active library's `.workspaces` directory and reference library audio instead of duplicating it. They are local to that library and are not portable audio packages.
+
+Directly added WAVs must be copied into the library before saving; use **Import timeline files to library** to do this while keeping their existing clip edits. Tempo, key and beat decisions are saved; opening a matched workspace recomputes its audio from the original library stems before the mix is available. If processing fails, retry or open another workspace; saved data is retained. The app warns if library analysis differs from the saved decisions and refuses to silently replace audio that changed since saving. Save errors remain visible and unsaved changes are protected when switching or closing. Missing stems and passages beyond a shorter replacement remain visible and unavailable while other audio can be used. Restore or replace the stem in the library, then retry recovery. For older workspaces with no saved passage duration, choosing the full replacement requires explicit confirmation.
 
 Use **Import stem files** or **Import song folder** in the library to copy existing WAVs into a new library song. Choose the source song name and identify any unfamiliar stem names before importing. WAVs placed directly in a library song folder are discovered on launch; expand the song to assign a type to any unfamiliar files. Importing does not change the original files or the timeline.
 
@@ -107,9 +117,17 @@ The timeline groups matching sounds together. Each source song has a consistent 
 
 Click or drag anywhere on the waveforms to seek. Shorter stems fall silent when they end. Adding WAVs keeps existing levels, mutes and solos and pauses playback at zero.
 
+Each stem starts as a full-length passage. Use its edge handles to trim it and the middle handle to move it; the Edit control also allows exact source and timeline times, splitting, duplication and deletion. Source times always refer to the original audio. Passages from the same stem cannot overlap. Edits never change the source WAV. A short fade at each passage edge reduces clicks, and playback and export use the same passage positions and fades. Tempo and key matching work with edited passages; a tempo change or revert that would cause overlap is refused so the passages can be moved or trimmed first.
+
+Select a passage to reveal its controls; selecting with the keyboard leaves the playhead in place, while clicking a passage also seeks to that point. Use the zoom controls and horizontal scrollbar for precise work, or **Full arrangement** to return to the overview. When a reference beat grid is available, snapping is on by default for movement and trimming, including numeric edits; turn it off for exact unsnapped positions. The selected passage's handles also accept arrow keys (one beat when snapping, otherwise 0.01 seconds; Shift uses one second when snapping is off). Playback, snap and workspace saving remain accessible above the timeline while scrolling.
+
+Use **Undo** and **Redo** in the playback controls for passage and group placement edits, including beat alignment. History lasts only for the active workspace session. Adding or reassigning stems, changing matching, or reopening or switching workspaces clears it so an older edit cannot restore incompatible audio.
+
 ## Align songs
 
 Drag a song's alignment handle left or right to move all of its stems together. Click its name above the timeline to enter an offset in seconds or remove it from the mix. Offsets cannot be negative, and the song keeps its original speed. Removing a song leaves its files on disk.
+
+Beat alignment shows a proposed movement based on the earliest passage of each song. Apply it explicitly to move the source song's passages together; matching the tempo alone does not move them. An alignment that would move any passage before zero is unavailable.
 
 ## Export a mix
 

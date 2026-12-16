@@ -8,6 +8,124 @@ import { wave } from './wave'
 import { createHash } from 'node:crypto'
 import { createSeparation } from '../server/separation'
 
+test('explicitly replacing missing audio preserves the stem identity and unrelated files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'library-replace-'))
+  const folder = join(root, 'Song')
+  await mkdir(folder)
+  const original = wave('vocals.wav', 1).buffer, replacement = wave('vocals.wav', 2).buffer
+  await writeFile(join(folder, 'vocals.wav'), original)
+  const handler = createLibrary(root)
+  const server = createServer((req, res) => handler(req, res, () => res.writeHead(404).end()))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('No test port')
+  const base = `http://127.0.0.1:${address.port}`, headers = { 'X-Stem-Request': '1' }
+  try {
+    const stem = (await (await fetch(base, { headers })).json()).songs[0].stems[0]
+    await writeFile(join(folder, 'vocals.wav'), replacement)
+    await mkdir(join(root, '.workspaces'))
+    await writeFile(join(root, '.workspaces', 'workspaces.json'), JSON.stringify({ revision: 1, workspaces: [{ name: 'Old mix', stems: [{ libraryStemId: stem.id }] }] }))
+    const stale = await fetch(base + '/relink/' + stem.id, { method: 'POST', headers: { ...headers,
+      'X-Confirm-Relink': '1', 'X-Allow-Replacement': '1', 'X-Expected-Original': stem.contentHash,
+      'X-Replacement-Hash': createHash('sha256').update(replacement).digest('hex'), 'X-Workspace-Revision': '9' }, body: replacement })
+    expect(stale.ok).toBe(false)
+    expect(await readFile(join(folder, 'vocals.wav'))).toEqual(replacement)
+    const response = await fetch(base + '/relink/' + stem.id, { method: 'POST', headers: { ...headers,
+      'X-Confirm-Relink': '1', 'X-Allow-Replacement': '1', 'X-Expected-Original': stem.contentHash,
+      'X-Replacement-Hash': createHash('sha256').update(replacement).digest('hex'), 'X-Workspace-Revision': '1' }, body: replacement })
+    expect(response.status).toBe(204)
+    const updated = (await (await fetch(base, { headers })).json()).songs[0].stems.find((item: { id: string }) => item.id === stem.id)
+    expect(updated.contentHash).toBe(createHash('sha256').update(replacement).digest('hex'))
+    expect(updated.replacementHistory).toContain(stem.contentHash)
+    expect(updated.replacementHistory).toContain('none')
+    expect(await readFile(join(folder, 'vocals.wav'))).toEqual(replacement)
+    expect(Buffer.from(await (await fetch(base + '/stems/' + stem.id, { headers })).arrayBuffer())).toEqual(replacement)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a legacy missing stem without a fingerprint requires explicit replacement confirmation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'library-legacy-'))
+  const folder = join(root, 'Song')
+  await mkdir(folder)
+  const original = wave('vocals.wav', 1).buffer
+  await writeFile(join(folder, 'vocals.wav'), original)
+  const handler = createLibrary(root)
+  const server = createServer((req, res) => handler(req, res, () => res.writeHead(404).end()))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('No test port')
+  const base = `http://127.0.0.1:${address.port}`, headers = { 'X-Stem-Request': '1' }
+  try {
+    const first = (await (await fetch(base, { headers })).json()).songs[0].stems[0]
+    await rm(join(folder, 'vocals.wav'))
+    await fetch(base, { headers })
+    const index = JSON.parse(await readFile(join(root, 'library.json'), 'utf8'))
+    delete index.songs[0].stems[0].contentHash
+    delete index.songs[0].stems[0].hashSignature
+    await writeFile(join(root, 'library.json'), JSON.stringify(index))
+    const knownHash = createHash('sha256').update(original).digest('hex')
+    await mkdir(join(root, '.workspaces'))
+    await writeFile(join(root, '.workspaces', 'workspaces.json'), JSON.stringify({ revision: 1, workspaces: [{ name: 'Legacy mix', stems: [{ libraryStemId: first.id }], sourceFingerprints: { [first.id]: knownHash } }] }))
+    const candidate = wave('vocals.wav', 2).buffer
+    const plain = await fetch(base + '/relink/' + first.id, { method: 'POST', headers: { ...headers, 'X-Confirm-Relink': '1' }, body: candidate })
+    expect(plain.ok).toBe(false)
+    const accepted = await fetch(base + '/relink/' + first.id, { method: 'POST', headers: { ...headers, 'X-Confirm-Relink': '1', 'X-Allow-Replacement': '1', 'X-Expected-Original': 'none', 'X-Workspace-Revision': '1', 'X-Replacement-Hash': createHash('sha256').update(candidate).digest('hex') }, body: candidate })
+    expect(accepted.status).toBe(204)
+    const stem = (await (await fetch(base, { headers })).json()).songs[0].stems[0]
+    expect(stem.id).toBe(first.id)
+    expect(stem.replacementHistory).toContain('none')
+    expect(stem.replacementHistory).toContain(knownHash)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('library analysis and corrections survive a fresh service', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'library-analysis-'))
+  await mkdir(join(root, 'Song'))
+  await writeFile(join(root, 'Song', 'vocals.wav'), wave('vocals.wav', 1).buffer)
+  async function start() {
+    const handler = createLibrary(root)
+    const server = createServer((req, res) => handler(req, res, () => res.writeHead(404).end()))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('No test port')
+    return { server, base: `http://127.0.0.1:${address.port}` }
+  }
+  let { server, base } = await start()
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }
+  try {
+    const song = (await (await fetch(base, { headers })).json()).songs[0]
+    const analysis = { status: 'ready', fingerprint: song.fingerprint, manualBpm: 123,
+      result: { bpm: 120, bpmConfidence: 0.8, bpmAlternatives: [], key: null, keyConfidence: 0,
+        keyAlternatives: [], firstBeat: 0.5, downbeat: 0.5, beats: [0.5], beatConfidence: 0.8, tempoFallback: true } }
+    const saved = await fetch(base + '/songs/' + song.id + '/analysis', { method: 'PUT', headers, body: JSON.stringify(analysis) })
+    expect(saved.status).toBe(204)
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    ;({ server, base } = await start())
+    const restored = (await (await fetch(base, { headers })).json()).songs[0]
+    expect(restored.analysis).toEqual(analysis)
+    await writeFile(join(root, 'Song', 'drums.wav'), wave('drums.wav', 1).buffer)
+    const changed = (await (await fetch(base, { headers })).json()).songs[0]
+    expect(changed.fingerprint).not.toBe(analysis.fingerprint)
+    expect(changed.analysis.manualBpm).toBe(123)
+    expect((await fetch(base + '/songs/' + song.id + '/analysis', { method: 'PUT', headers, body: JSON.stringify(analysis) })).status).toBe(409)
+    const replacement = Buffer.from(wave('vocals.wav', 1).buffer)
+    replacement[replacement.length - 1] ^= 1
+    await writeFile(join(root, 'Song', 'vocals.wav'), replacement)
+    const replaced = (await (await fetch(base, { headers })).json()).songs[0]
+    expect(replaced.fingerprint).not.toBe(changed.fingerprint)
+    expect(replaced.analysis.manualBpm).toBe(123)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('discovers library files and preserves their identity across service restarts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sound-library-test-'))
   const song = join(root, 'A song')
@@ -35,7 +153,7 @@ test('discovers library files and preserves their identity across service restar
     expect((await (await fetch(base, { headers })).json()).songs).toEqual(first.songs)
     expect(JSON.parse(await readFile(join(root, 'library.json'), 'utf8')).version).toBe(1)
     await rm(join(song, 'vocals.wav'))
-    expect((await (await fetch(base, { headers })).json()).songs).toEqual([])
+    expect((await (await fetch(base, { headers })).json()).songs[0]).toMatchObject({ id: first.songs[0].id, stems: [{ id: first.songs[0].stems[0].id, missing: true }] })
     await writeFile(join(song, 'vocals.wav'), wave('vocals.wav', 1).buffer)
     expect((await (await fetch(base, { headers })).json()).songs).toEqual(first.songs)
     await writeFile(join(root, 'library.json'), '{ invalid')

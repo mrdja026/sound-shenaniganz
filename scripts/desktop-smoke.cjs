@@ -22,12 +22,13 @@ async function main() {
     if (process.platform === 'win32') env.PATH = path.join(process.env.SystemRoot, 'System32')
     if (process.platform === 'darwin') env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
   }
-  const desktop = await _electron.launch({
+  const launch = () => _electron.launch({
     ...(packaged ? { executablePath: path.resolve(process.platform === 'darwin'
       ? 'media/desktop-release/mac-arm64/Sound Shenaniganz.app/Contents/MacOS/Sound Shenaniganz'
       : 'media/desktop-release/win-unpacked/Sound Shenaniganz.exe') } : {}),
     args: [...(packaged ? [] : ['.']), '--user-data-dir=' + path.resolve('media/electron-test-profile')],
     env, timeout: 30000 })
+  let desktop = await launch()
   try {
     const page = await desktop.firstWindow()
     await page.getByRole('button', { name: 'Separate song' }).waitFor()
@@ -40,6 +41,13 @@ async function main() {
     await page.getByRole('region', { name: 'Library' }).getByText('Test song').click()
     await page.getByRole('button', { name: 'Add all stems from Test song' }).click()
     await page.getByText('1 stem', { exact: true }).waitFor({ timeout: 10000 })
+    await page.getByRole('button', { name: 'Edit passage vocals.wav' }).click()
+    const editor = page.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+    await editor.getByLabel('Clip source start').fill('0.1')
+    await editor.getByLabel('Clip source end').fill('0.8')
+    await editor.getByRole('button', { name: 'Apply' }).click()
+    await page.getByRole('button', { name: 'Save workspace', exact: true }).click()
+    await page.getByRole('region', { name: 'Workspace' }).getByText('Saved', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Play', exact: true }).click()
     await page.getByRole('button', { name: 'Pause', exact: true }).waitFor({ timeout: 10000 })
     console.log('Library stem loaded and playback started.')
@@ -69,6 +77,20 @@ async function main() {
       }
       console.log(`Packaged processor separated six stems on ${gpu ? 'CUDA' : 'CPU'} and handled analysis and transform requests.`)
     }
+    await page.getByRole('button', { name: 'Edit passage vocals.wav' }).click()
+    const closeEditor = page.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+    await closeEditor.getByLabel('Clip source start').fill('0.2')
+    await closeEditor.getByRole('button', { name: 'Apply' }).click()
+    await page.getByRole('region', { name: 'Workspace' }).getByText('Unsaved changes', { exact: true }).waitFor()
+    await desktop.close()
+    desktop = await launch()
+    const reopened = await desktop.firstWindow()
+    await reopened.getByRole('button', { name: 'Edit passage vocals.wav' }).click({ timeout: 15000 })
+    const restored = reopened.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+    const start = await restored.getByLabel('Clip source start').inputValue()
+    if (Number(start) !== 0.2) throw new Error('Close-time workspace save was not restored')
+    await restored.getByRole('button', { name: 'Cancel' }).click()
+    console.log('Close-time save reopened with the edited passage.')
   } finally { await desktop.close(); await fs.rm(library, { recursive: true, force: true }) }
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })
