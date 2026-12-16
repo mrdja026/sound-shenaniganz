@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { LibraryImport } from './LibraryImport'
 import { effectiveBpm, effectiveKey, KEY_OPTIONS, keyByLabel, requestSongAnalysis, type SongAnalysis } from './analysis'
 
-export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, stems: { id: string, name: string, kind?: string }[], unidentified?: { id: string, name: string }[] }
+export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, stems: { id: string, name: string, kind?: string, contentHash?: string }[], unidentified?: { id: string, name: string }[] }
 
 function BpmCorrection({ song, save }: { song: LibrarySong, save: (value: number | undefined) => void }) {
   const current = song.analysis?.manualBpm
