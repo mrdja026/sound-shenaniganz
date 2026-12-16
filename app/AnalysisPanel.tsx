@@ -339,13 +339,14 @@ export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
       </span>
     </summary>
     <div className="analysis-cards">
-      {songs.map(song => <AnalysisCard key={song.id} song={song} analysis={song.analysis}
+      {songs.map(song => <div key={song.id} inert={stems.some(stem => stem.unavailable && (stem.song.id === song.id || stem.song.id === reference.id))}>
+        <AnalysisCard song={song} analysis={song.analysis}
         isReference={song.id === reference.id} referenceSong={reference} referenceBpm={referenceBpm}
-        stems={stems}
+        stems={stems.filter(stem => !stem.unavailable)}
         onManualBpm={onManualBpm} onManualKey={onManualKey} onRetry={onRetry}
         onMatchTempo={onMatchTempo} onRevertTempo={onRevertTempo}
         onAlign={onAlign}
-        onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />)}
+        onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} /></div>)}
     </div>
   </details>
 }

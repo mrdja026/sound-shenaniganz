@@ -12,7 +12,7 @@ import { separationJob } from './separation'
 import type { SongAnalysis } from '../app/analysis'
 import { keyByLabel } from '../app/analysis'
 
-type Stem = { id: string, name: string, path: string, kind?: string, contentHash?: string, hashSignature?: string, missing?: boolean, changed?: boolean, unreadable?: boolean, excluded?: boolean }
+type Stem = { id: string, name: string, path: string, kind?: string, contentHash?: string, hashSignature?: string, missing?: boolean, changed?: boolean, unreadable?: boolean, excluded?: boolean, replacementHistory?: string[] }
 type Song = { id: string, name: string, path: string, stems: Stem[], unidentified?: Stem[], artist?: string, duration?: number, sourceHash?: string, sourceName?: string, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, excluded?: boolean }
 type Index = { version: 1, songs: Song[] }
 type ImportFile = { path: string, name: string, kind: string, hash: string }
@@ -38,7 +38,9 @@ function validIndex(index: Index) {
     Array.isArray(song.stems) && (song.unidentified === undefined || Array.isArray(song.unidentified)) &&
     [...song.stems, ...(song.unidentified ?? [])].every(stem => stem && typeof stem.id === 'string' &&
       validId.test(stem.id) && unique(stem.id, ids) && typeof stem.name === 'string' &&
-      wavName.test(stem.name) && (stem.kind === undefined || kinds.includes(stem.kind)) && stem.path === song.path + '/' + stem.name && unique(stem.path, paths)))
+      wavName.test(stem.name) && (stem.kind === undefined || kinds.includes(stem.kind)) &&
+      (stem.replacementHistory === undefined || (Array.isArray(stem.replacementHistory) && stem.replacementHistory.length <= 1000 && stem.replacementHistory.every(value => value === 'none' || /^[a-f0-9]{64}$/.test(value)))) &&
+      stem.path === song.path + '/' + stem.name && unique(stem.path, paths)))
 }
 
 async function requestJson(req: NodeJS.ReadableStream) {
@@ -502,17 +504,59 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
             const index = await scan()
             const song = index.songs.find(item => [...item.stems, ...(item.unidentified ?? [])].some(stem => stem.id === relink[1]))
             const stem = song && [...song.stems, ...(song.unidentified ?? [])].find(item => item.id === relink[1])
-            if (!song || !stem || !stem.missing || stem.changed) return false
-            if (!stem.contentHash) throw new Error('The original audio has no saved fingerprint; recovery requires workspace recovery support.')
-            if (await hashFile(source) !== stem.contentHash) throw new Error('The replacement does not match the original audio. Different replacements require workspace recovery support.')
+            if (!song || !stem || (!stem.missing && req.headers['x-allow-replacement'] !== '1')) return false
+            const hash = await hashFile(source)
+            const replacement = hash !== stem.contentHash || !stem.contentHash
+            if (!replacement && !stem.missing) return true
+            if (replacement && req.headers['x-allow-replacement'] !== '1') throw new Error('The replacement does not match the original audio. Different replacements require workspace recovery support.')
+            if (replacement && (req.headers['x-expected-original'] !== (stem.contentHash ?? 'none') || req.headers['x-replacement-hash'] !== hash)) throw new Error('Audio identity changed since confirmation; please review the replacement again.')
+            const acceptedHashes = new Set([...(stem.replacementHistory ?? []), stem.contentHash ?? 'none'])
+            let releaseWorkspace: (() => Promise<void>) | undefined
+            if (replacement) {
+              const workspaces = join(base, '.workspaces')
+              await mkdir(workspaces, { recursive: true })
+              releaseWorkspace = await lock(workspaces, { lockfilePath: join(workspaces, '.write-lock'), stale: 60000, retries: { retries: 100, factor: 1, minTimeout: 50, maxTimeout: 50 } })
+              try {
+                const store = JSON.parse(await readFile(join(workspaces, 'workspaces.json'), 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return '{"revision":0,"workspaces":[]}'; throw error }))
+                if (String(store.revision ?? 0) !== req.headers['x-workspace-revision']) throw new Error('Workspaces changed since confirmation; review the replacement again.')
+                if (!Array.isArray(store.workspaces)) throw new Error('Cannot inspect saved workspaces; the replacement was not applied.')
+                for (const workspace of store.workspaces) {
+                  if (!Array.isArray(workspace.stems)) throw new Error('Cannot inspect saved workspace stems; the replacement was not applied.')
+                  if (!workspace.stems.some((item: { libraryStemId?: string }) => item?.libraryStemId === stem.id)) continue
+                  const savedHash: unknown = workspace.sourceFingerprints?.[stem.id]
+                  if (savedHash !== undefined) {
+                    if (typeof savedHash !== 'string' || !/^[a-f0-9]{64}$/.test(savedHash)) throw new Error('A saved workspace audio identity is invalid; the replacement was not applied.')
+                    acceptedHashes.add(savedHash)
+                  } else acceptedHashes.add('none')
+                }
+                if (acceptedHashes.size > 1000) throw new Error('Too many previous audio identities; the replacement was not applied.')
+              } catch (error) { await releaseWorkspace(); throw error }
+            }
+            try {
             const folder = join(base, song.path)
             await mkdir(folder, { recursive: false }).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error })
             const actualBase = await realpath(base)
             const folderInfo = await lstat(folder)
             if (!folderInfo.isDirectory() || folderInfo.isSymbolicLink() || !samePath(await realpath(folder), join(actualBase, song.path))) throw new Error('Library folder is not safe for relinking.')
-            await copyStem(source, join(folder, stem.name))
+            const newName = stem.changed || !stem.missing ? stem.name.replace(/\.wav$/i, '') + ' recovered ' + randomUUID() + '.wav' : stem.name
+            await copyStem(source, join(folder, newName))
+            if (replacement || stem.changed) {
+              stem.name = newName
+              stem.path = song.path + '/' + newName
+              stem.contentHash = hash
+              delete stem.hashSignature
+              delete stem.missing
+              delete stem.changed
+              delete stem.unreadable
+              if (replacement) stem.replacementHistory = [...acceptedHashes]
+              try { await writeIndex(index) }
+              catch (error) {
+                throw new Error('Could not update the library after copying the replacement. The copied audio was preserved at ' + join(folder, newName) + '. ' + (error instanceof Error ? error.message : String(error)))
+              }
+            }
             await scan()
             return true
+            } finally { await releaseWorkspace?.() }
           })
           return void res.writeHead(restored ? 204 : 409).end(restored ? undefined : 'Stem is no longer missing.')
         } finally { await rm(dir, { recursive: true, force: true }) }
@@ -522,8 +566,8 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
       if (req.url === '/' || req.url === '') {
         res.setHeader('Content-Type', 'application/json')
         return void res.end(JSON.stringify({ songs: index.songs.map(({ id, name, artist, duration, stems, unidentified, fingerprint, analysis, analysisError, excluded }) =>
-          ({ id, name, artist, duration, fingerprint, analysis, analysisError, excluded, stems: stems.map(({ id, name, kind, missing, changed, excluded, contentHash }) => ({ id, name, kind, missing, changed, excluded, contentHash })),
-            unidentified: (unidentified ?? []).map(({ id, name, missing, changed, excluded, contentHash }) => ({ id, name, missing, changed, excluded, contentHash })) })) }))
+          ({ id, name, artist, duration, fingerprint, analysis, analysisError, excluded, stems: stems.map(({ id, name, kind, missing, changed, excluded, contentHash, replacementHistory }) => ({ id, name, kind, missing, changed, excluded, contentHash, replacementHistory })),
+            unidentified: (unidentified ?? []).map(({ id, name, missing, changed, excluded, contentHash, replacementHistory }) => ({ id, name, missing, changed, excluded, contentHash, replacementHistory })) })) }))
       }
       const match = /^\/stems\/([a-f0-9-]+)$/i.exec(req.url ?? '')
       const stem = index.songs.flatMap(song => [...song.stems, ...(song.unidentified ?? [])]).find(item => item.id === match?.[1])

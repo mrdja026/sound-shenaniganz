@@ -56,6 +56,8 @@ export type Stem = Mix & {
   sound: string
   clips?: ClipRange[]
   sourceFile?: File
+  sourceDuration?: number
+  unavailable?: { reason: string, saved: unknown }
 }
 
 export function newSong(songs: Song[], name: string): Song {
@@ -194,6 +196,7 @@ export function Mixer({ stems, songs, update, arrange, duration, position, seek,
     return () => observer.disconnect()
   }, [])
   function moveSong(song: Song, offset: number) {
+    if (stems.some(stem => stem.song.id === song.id && stem.unavailable)) return
     const nextOffset = Math.max(0, Math.round(offset * 1000) / 1000)
     const replacement = { ...song, offset: nextOffset }
     const delta = nextOffset - song.offset
@@ -286,7 +289,7 @@ export function Mixer({ stems, songs, update, arrange, duration, position, seek,
   }
   return <>{clipNotice && <p role="alert">{clipNotice} <button onClick={() => setClipNotice('')}>Dismiss</button></p>}<div className="song-management" aria-label="Song alignment">
     {songs.map(song => <div className="song-alignment" key={song.id} style={{ color: song.color }}>
-      <button disabled={loading} title={song.name} aria-label={'Manage ' + song.name} onClick={() => manage(song)}><span>{song.name}</span></button>
+      <button disabled={loading || stems.some(stem => stem.song.id === song.id && stem.unavailable)} title={song.name} aria-label={'Manage ' + song.name} onClick={() => manage(song)}><span>{song.name}</span></button>
       <span aria-label={'Offset ' + song.name}>{(drag?.song.id === song.id ? preview ?? song.offset : song.offset).toFixed(2)} s</span>
       <div className="drag-track">
         <button disabled={loading} className="drag-song" aria-label={'Drag ' + song.name}
@@ -330,17 +333,18 @@ export function Mixer({ stems, songs, update, arrange, duration, position, seek,
           <div className="instrument" title={stem.sound}>{first ? <Icon size={17} /> : <i />}</div>
           <div className="identity">
             {first && <small title={stem.sound}>{stem.sound}</small>}
-            <button disabled={loading} title={'Assign ' + label} aria-label={'Assign ' + label} onClick={() => edit(index)}>
+            <button disabled={loading || !!stem.unavailable} title={'Assign ' + label} aria-label={'Assign ' + label} onClick={() => edit(index)}>
               <b>{stem.song.name}</b><Pencil size={12} />
             </button>
-            <span title={stem.name}>{stem.name}</span>
+            <span title={stem.name}>{stem.unavailable ? stem.unavailable.reason + ': ' : ''}{stem.name}</span>
+            {stem.unavailable && !stem.clips && !stem.sourceDuration && <small>Passage duration unknown</small>}
           </div>
           <div className="controls">
-            <button disabled={loading} className="mute" title="Mute" aria-label={'Mute ' + label} aria-pressed={stem.muted}
+            <button disabled={loading || !!stem.unavailable} className="mute" title="Mute" aria-label={'Mute ' + label} aria-pressed={stem.muted}
               onClick={() => change(index, { muted: !stem.muted })}>M</button>
-            <button disabled={loading} className="solo" title="Solo" aria-label={'Solo ' + label} aria-pressed={stem.solo}
+            <button disabled={loading || !!stem.unavailable} className="solo" title="Solo" aria-label={'Solo ' + label} aria-pressed={stem.solo}
               onClick={() => change(index, { solo: !stem.solo })}>S</button>
-            <input disabled={loading} type="range" aria-label={'Volume ' + label} min="0" max="150"
+            <input disabled={loading || !!stem.unavailable} type="range" aria-label={'Volume ' + label} min="0" max="150"
               value={percent} aria-valuetext={percent + '%'}
               style={{ backgroundSize: (percent / 1.5) + '% 100%' }}
               onChange={e => change(index, { volume: e.target.valueAsNumber / 100 })} />
@@ -360,7 +364,9 @@ export function Mixer({ stems, songs, update, arrange, duration, position, seek,
           const matchingActive = stem.song.tempoMatch?.status === 'processing' || stem.song.keyMatch?.status === 'processing'
           const isSelected = selected?.stemId === stem.id && selected.index === clipIndex
           return <div key={clipIndex} style={{ position: 'absolute', left: 100 * shown.start / duration + '%', width: 100 * (shown.sourceEnd - shown.sourceStart) / duration + '%', height: '100%' }}>
-          <Waveform buffer={stem.buffer} name={stem.name} sourceStart={shown.sourceStart} sourceEnd={shown.sourceEnd} duration={shown.sourceEnd - shown.sourceStart} />
+          {stem.unavailable || clip.sourceEnd > stem.originalBuffer.duration
+            ? <span role="img" aria-label={'Unavailable passage ' + stem.name + ', source ' + clip.sourceStart + ' to ' + clip.sourceEnd + ' seconds'}>Unavailable</span>
+            : <Waveform buffer={stem.buffer} name={stem.name} sourceStart={shown.sourceStart} sourceEnd={shown.sourceEnd} duration={shown.sourceEnd - shown.sourceStart} />}
           <button type="button" className="clip-select" aria-label={'Select passage ' + (clipIndex + 1) + ' ' + stem.name} aria-pressed={isSelected}
             onClick={event => {
               setSelectedClip({ stemId: stem.id, index: clipIndex })
@@ -369,7 +375,7 @@ export function Mixer({ stems, songs, update, arrange, duration, position, seek,
                 seek(Math.max(0, Math.min(duration, (event.clientX - row.left) / row.width * duration)))
               }
             }} />
-          {isSelected && <>
+          {isSelected && !stem.unavailable && clip.sourceEnd <= stem.originalBuffer.duration && <>
           {(['left', 'move', 'right'] as const).map(mode => <button key={mode} type="button" disabled={loading} className={'clip-handle ' + mode} aria-label={(mode === 'move' ? 'Move ' : mode === 'left' ? 'Trim start ' : 'Trim end ') + stem.name} title={matchingActive ? 'Wait for matching to finish' : 'Drag or use arrow keys to ' + mode} onKeyDown={event => {
             if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
             event.preventDefault()

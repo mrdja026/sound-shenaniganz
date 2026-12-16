@@ -8,6 +8,7 @@ export function tempoRatio(stem: Stem): number {
 }
 
 export function sourceClips(stem: Stem): ClipRange[] {
+  if (stem.unavailable && !stem.clips) return stem.sourceDuration ? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.sourceDuration }] : []
   return stem.clips ?? [{ start: stem.song.offset, sourceStart: 0, sourceEnd: stem.originalBuffer.duration }]
 }
 

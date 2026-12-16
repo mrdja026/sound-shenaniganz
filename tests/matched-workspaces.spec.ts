@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { wave } from './wave'
 import { randomUUID } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 test.afterEach(async ({ request }) => {
@@ -56,6 +56,45 @@ async function prepareMatched(page: Page, suffix: string) {
   await page.getByRole('button', { name: 'Match tempo for Passage ' + suffix }).click()
   await expect(page.getByLabel('Tempo match Passage ' + suffix)).toContainText('×1.250')
 }
+
+test('a shorter replacement keeps matched passages and unaffected audio intact', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(window, 'showSaveFilePicker', { value: async () => (await navigator.storage.getDirectory()).getFileHandle('matched-recovery.wav', { create: true }) }))
+  await mockAudio(page)
+  await prepareMatched(page, 'short replacement')
+  await page.getByRole('button', { name: 'Edit passage vocals.wav' }).click()
+  const editor = page.getByRole('dialog', { name: 'Edit clip vocals.wav' })
+  await editor.getByLabel('Split source time').fill('2.5')
+  await editor.getByRole('button', { name: 'Split', exact: true }).click()
+  await expect(page.getByRole('button', { name: /Select passage \d vocals\.wav/ })).toHaveCount(2)
+  await page.getByRole('button', { name: 'Save workspace', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Workspace' })).toContainText('Saved')
+
+  await rm(join(process.env.SHENANIGANZ_LIBRARY_TEST_ROOT!, 'Passage short replacement', 'vocals.wav'))
+  await page.reload()
+  await expect(page.locator('.identity').filter({ hasText: 'Missing: vocals.wav' })).toBeVisible()
+  const card = page.locator('details.library-song').filter({ hasText: 'Passage short replacement' })
+  await card.locator('summary').click()
+  await card.getByLabel('Relink vocals.wav').setInputFiles(wave('replacement.wav', 3))
+  await expect(card.getByLabel('Select vocals.wav')).toBeEnabled()
+  await page.reload()
+  await expect(page.getByLabel('Tempo match Passage short replacement')).toContainText('×1.250')
+  await expect(page.getByLabel('Unavailable passage vocals.wav, source 2.5 to 5 seconds')).toBeVisible()
+  await page.getByRole('button', { name: 'Select passage 1 vocals.wav' }).click()
+  await page.getByRole('button', { name: 'Edit passage vocals.wav' }).click()
+  await expect(editor.getByLabel('Clip source start')).toHaveValue('0')
+  await expect(editor.getByLabel('Clip source end')).toHaveValue('2.5')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('button', { name: 'Mute Passage short replacement vocals.wav' }).click()
+  await page.getByRole('button', { name: 'Export WAV' }).click()
+  await expect(page.getByText('Saved matched-recovery.wav.')).toBeAttached()
+  const peak = await page.evaluate(async () => {
+    const file = await (await (await navigator.storage.getDirectory()).getFileHandle('matched-recovery.wav')).getFile()
+    const bytes = new DataView(await file.arrayBuffer())
+    const rate = bytes.getUint32(24, true)
+    return Math.max(...Array.from({ length: 100 }, (_, i) => Math.abs(bytes.getFloat32(44 + (Math.round(rate * 0.25) + i) * 8, true))))
+  })
+  expect(peak).toBeGreaterThan(0.1)
+})
 
 test('a matched arrangement can be saved, reopened and restored', async ({ page }) => {
   await mockAudio(page)

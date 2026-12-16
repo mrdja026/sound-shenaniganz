@@ -22,6 +22,7 @@ function validStore(value: any): boolean {
         !stem.song || typeof stem.song.id !== 'string' || typeof stem.song.name !== 'string' || typeof stem.song.color !== 'string' || !Number.isFinite(stem.song.offset) || stem.song.offset < 0) return false
       stems.add(stem.id)
       if (stem.sourceSampleRate !== undefined && (!Number.isInteger(stem.sourceSampleRate) || stem.sourceSampleRate < 8000 || stem.sourceSampleRate > 384000)) return false
+      if (stem.sourceDuration !== undefined && (!Number.isFinite(stem.sourceDuration) || stem.sourceDuration <= 0 || stem.sourceDuration > 10000000)) return false
       const tempo = stem.song.tempoMatch
       if (tempo !== undefined && (!tempo || !['applied', 'stale', 'failed'].includes(tempo.status) ||
         !Number.isFinite(tempo.ratio) || tempo.ratio <= 0 || tempo.ratio > 100 ||
@@ -69,6 +70,14 @@ export function createWorkspaces(libraryRoot: string): Connect.NextHandleFunctio
       }
       if (req.method === 'GET') { res.setHeader('Content-Type', 'application/json'); return void res.end(JSON.stringify(data)) }
       if (req.method !== 'PUT') return void res.writeHead(405).end()
+      const expectedStem = req.headers['x-expected-library-stem']
+      const expectedHash = req.headers['x-expected-library-hash']
+      if (expectedStem !== undefined || expectedHash !== undefined) {
+        if (typeof expectedStem !== 'string' || !/^[a-f0-9-]{36}$/i.test(expectedStem) || typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/.test(expectedHash)) return void res.writeHead(400).end('Invalid audio identity precondition')
+        const library = JSON.parse(await readFile(join(libraryRoot, 'library.json'), 'utf8')) as { songs: { stems: { id: string, contentHash?: string }[], unidentified?: { id: string, contentHash?: string }[] }[] }
+        const stem = library.songs.flatMap(song => [...song.stems, ...(song.unidentified ?? [])]).find(item => item.id === expectedStem)
+        if (stem?.contentHash !== expectedHash) return void res.writeHead(409).end('Replacement audio changed since confirmation. Review it again.')
+      }
       let body = ''
       for await (const chunk of req) { body += chunk.toString(); if (body.length > 4_000_000) throw new Error('Workspace is too large') }
       const next = JSON.parse(body)

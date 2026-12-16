@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { LibraryImport } from './LibraryImport'
 import { effectiveBpm, effectiveKey, KEY_OPTIONS, keyByLabel, requestSongAnalysis, type SongAnalysis } from './analysis'
 
-type LibraryStem = { id: string, name: string, kind?: string, missing?: boolean, changed?: boolean, excluded?: boolean, contentHash?: string }
+export type LibraryStem = { id: string, name: string, kind?: string, missing?: boolean, changed?: boolean, excluded?: boolean, contentHash?: string, replacementHistory?: string[] }
 export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, analysisError?: string, excluded?: boolean, stems: LibraryStem[], unidentified?: LibraryStem[] }
 
 function BpmCorrection({ song, save }: { song: LibrarySong, save: (value: number | undefined) => void }) {
@@ -109,9 +109,33 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
     setNotice(result.deleted.map(name => 'Deleted ' + name).join('. ') + (result.failed.length ? ' Could not delete: ' + result.failed.join('; ') : ''))
     setRefresh(value => value + 1)
   }
-  async function relink(song: LibrarySong, stem: { id: string, name: string }, file: File) {
-    if (!window.confirm('Restore ' + stem.name + ' from ' + song.name + ' using ' + file.name + '? Only an identical file can be restored. All workspaces using this stem will use it.')) return
-    const response = await fetch('/api/library/relink/' + stem.id, { method: 'POST', headers: { 'X-Stem-Request': '1', 'X-Confirm-Relink': '1' }, body: file })
+  async function relink(song: LibrarySong, stem: LibraryStem, file: File) {
+    const bytes = await file.arrayBuffer()
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
+    const different = !stem.contentHash || stem.contentHash !== hash
+    const headers: Record<string, string> = { 'X-Stem-Request': '1', 'X-Confirm-Relink': '1' }
+    if (different) {
+      const context = new AudioContext()
+      let duration: number
+      try { duration = (await context.decodeAudioData(bytes.slice(0))).duration } finally { await context.close() }
+      const response = await fetch('/api/workspaces', { headers: { 'X-Stem-Request': '1' } })
+      if (!response.ok) throw new Error('Could not check affected workspaces; replacement was not applied.')
+      const store = await response.json() as { revision?: number, workspaces: { name: string, stems: { libraryStemId?: string, clips?: { sourceEnd: number }[] }[] }[] }
+      const affected = store.workspaces.flatMap(workspace => {
+        const items = workspace.stems.filter(item => item.libraryStemId === stem.id)
+        if (!items.length) return []
+        const beyond = items.flatMap(item => item.clips ?? []).filter(clip => clip.sourceEnd > duration).length
+        const unknown = items.some(item => !item.clips?.length)
+        return [workspace.name + (beyond ? ' (' + beyond + ' passage(s) extend beyond the replacement)' : '') + (unknown ? ' (full-length passage duration unknown; inspect after recovery)' : '')]
+      })
+      if (!window.confirm('Replace ' + stem.name + ' from ' + song.name + ' with ' + file.name + '?\nOriginal SHA-256: ' + (stem.contentHash ?? 'unknown') + '\nOriginal song duration: ' + (song.duration ? song.duration.toFixed(2) + ' seconds (approximate stem duration)' : 'unknown') + '\nReplacement SHA-256: ' + hash + '\nReplacement duration: ' + duration.toFixed(2) + ' seconds\nAffected workspaces: ' + (affected.join(', ') || 'none') + '\nAll workspaces using this stem will use the replacement. Passages beyond its duration remain unavailable.')) return
+      headers['X-Allow-Replacement'] = '1'
+      headers['X-Expected-Original'] = stem.contentHash ?? 'none'
+      headers['X-Replacement-Hash'] = hash
+      headers['X-Workspace-Revision'] = String(store.revision ?? 0)
+    } else if (!window.confirm('Restore ' + stem.name + ' from ' + song.name + ' using ' + file.name + '? The selected audio is identical. All workspaces using this stem will use it.')) return
+    if (!stem.missing) headers['X-Allow-Replacement'] = '1'
+    const response = await fetch('/api/library/relink/' + stem.id, { method: 'POST', headers, body: file })
     if (!response.ok) throw new Error(await response.text())
     setError('')
     setRefresh(value => value + 1)
@@ -151,8 +175,8 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
           {stem.excluded ? <button onClick={() => void exclude('stems', stem.id, false).catch(e => setError(String(e)))}>Restore {stem.name} to library</button> : <>
           <label><input type="checkbox" disabled={stem.missing} aria-label={'Select ' + stem.name} checked={!!selected[stem.id] && !stem.missing}
             onChange={e => setSelected(previous => ({ ...previous, [stem.id]: e.target.checked }))} /> {stem.changed ? 'Changed on disk: ' : stem.missing ? 'Missing: ' : ''}{stem.name}</label>
-          {stem.changed && <p>{stem.contentHash ? 'Move the different file elsewhere, then locate the original WAV.' : 'The original has no saved fingerprint, so this file cannot be verified. Workspace recovery support is required.'}</p>}
-          {stem.missing && !stem.changed && <label> Locate WAV <input type="file" accept=".wav" aria-label={'Relink ' + stem.name} onChange={event => {
+          {stem.changed && <p>{stem.contentHash ? 'Locate the original WAV or review a replacement. The existing file will be preserved.' : 'The original has no saved fingerprint; review any replacement carefully.'}</p>}
+          {<label> {stem.missing ? 'Locate WAV' : 'Replace WAV'} <input type="file" accept=".wav" aria-label={(stem.missing ? 'Relink ' : 'Replace ') + stem.name} onChange={event => {
             const file = event.target.files?.[0]
             event.target.value = ''
             if (file) void relink(song, stem, file).catch(e => setError(e instanceof Error ? e.message : String(e)))
@@ -164,8 +188,8 @@ export function Library({ add, busy, revision, onSongs, retry, onCorrection }: {
         {(song.unidentified ?? []).map(stem => <div key={stem.id}>
           {stem.excluded ? <button onClick={() => void exclude('stems', stem.id, false).catch(e => setError(String(e)))}>Restore {stem.name} to library</button> : <>
           <span>{stem.changed ? 'Changed on disk: ' : stem.missing ? 'Missing: ' : 'Needs identification: '}{stem.name} </span>
-          {stem.changed && <p>{stem.contentHash ? 'Move the different file elsewhere, then locate the original WAV.' : 'The original has no saved fingerprint, so this file cannot be verified. Workspace recovery support is required.'}</p>}
-          {stem.missing && !stem.changed && <label>Locate WAV <input type="file" accept=".wav" aria-label={'Relink ' + stem.name} onChange={event => {
+          {stem.changed && <p>{stem.contentHash ? 'Locate the original WAV or review a replacement. The existing file will be preserved.' : 'The original has no saved fingerprint; review any replacement carefully.'}</p>}
+          {<label>{stem.missing ? 'Locate WAV' : 'Replace WAV'} <input type="file" accept=".wav" aria-label={(stem.missing ? 'Relink ' : 'Replace ') + stem.name} onChange={event => {
             const file = event.target.files?.[0]; event.target.value = ''
             if (file) void relink(song, stem, file).catch(e => setError(e instanceof Error ? e.message : String(e)))
           }} /></label>}

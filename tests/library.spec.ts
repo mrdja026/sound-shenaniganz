@@ -32,7 +32,7 @@ test('shows a missing library stem and restores it from the selected WAV', async
   } finally { await rm(folder, { recursive: true, force: true }) }
 })
 
-test('rejects a different replacement without changing the missing stem', async ({ page }) => {
+test('cancels a different replacement without changing the missing stem', async ({ page }) => {
   const folder = join(process.env.SHENANIGANZ_LIBRARY_TEST_ROOT!, 'Different replacement')
   await mkdir(folder)
   await writeFile(join(folder, 'vocals.wav'), wave('vocals.wav', 1).buffer)
@@ -43,9 +43,9 @@ test('rejects a different replacement without changing the missing stem', async 
     await page.reload()
     await page.getByText('Different replacement').click()
     const card = page.locator('details.library-song').filter({ hasText: 'Different replacement' })
-    page.once('dialog', dialog => dialog.accept())
+    const declined = new Promise<void>(resolve => page.once('dialog', async dialog => { await dialog.dismiss(); resolve() }))
     await card.getByLabel('Relink vocals.wav').setInputFiles(wave('vocals.wav', 2))
-    await expect(page.getByRole('alert')).toContainText('does not match the original')
+    await declined
     await expect(card).toContainText('Missing: vocals.wav')
     expect(await (await import('node:fs/promises')).access(join(folder, 'vocals.wav')).then(() => true, () => false)).toBe(false)
   } finally { await rm(folder, { recursive: true, force: true }) }

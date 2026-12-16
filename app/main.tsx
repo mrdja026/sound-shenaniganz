@@ -33,10 +33,10 @@ async function audioFingerprint(bytes: ArrayBuffer) {
 }
 
 function playbackClips(stems: Stem[]) {
-  return stems.flatMap<Stem & { clip?: ClipRange }>(stem => sourceClips(stem).map(clip => ({ ...stem, clip: effectiveClip(clip, tempoRatio(stem), stem.buffer.sampleRate) })))
+  return stems.flatMap<Stem & { clip?: ClipRange }>(stem => stem.unavailable ? [] : sourceClips(stem).filter(clip => clip.sourceEnd <= stem.originalBuffer.duration).map(clip => ({ ...stem, clip: effectiveClip(clip, tempoRatio(stem), stem.buffer.sampleRate) })))
 }
 
-type SavedStem = Omit<Stem, 'buffer' | 'originalBuffer' | 'sourceFile'> & { sourceSampleRate?: number }
+type SavedStem = Omit<Stem, 'buffer' | 'originalBuffer' | 'sourceFile' | 'unavailable'> & { sourceSampleRate?: number }
 type Workspace = { id: string, name: string, stems: SavedStem[], sourceFingerprints?: Record<string, string> }
 type WorkspaceStore = { version: 1, active: string, workspaces: Workspace[], revision?: number }
 type ArrangementEdit = { before: Stem[], after: Stem[] }
@@ -47,10 +47,16 @@ function savedStems(stems: Stem[]): SavedStem[] {
     if (song.tempoMatch?.status === 'applied') { protectedSongs.add(song.id); protectedSongs.add(song.tempoMatch.referenceId) }
     if (song.keyMatch?.status === 'applied') { protectedSongs.add(song.id); protectedSongs.add(song.keyMatch.referenceId); protectedSongs.add(song.keyMatch.targetSongId) }
   }
-  return stems.map(({ buffer: _buffer, originalBuffer, sourceFile: _file, song, ...stem }) => {
-    if (protectedSongs.has(song.id) || song.analysis?.manualBpm !== undefined || song.analysis?.manualKey !== undefined) return { ...stem, song, sourceSampleRate: originalBuffer.sampleRate }
+  return stems.map(({ buffer: _buffer, originalBuffer, sourceFile: _file, unavailable, song, ...stem }) => {
+    if (unavailable) {
+      const saved = unavailable.saved as SavedStem
+      if (protectedSongs.has(song.id) || song.analysis?.manualBpm !== undefined || song.analysis?.manualKey !== undefined) return { ...saved, song }
+      const { analysis: _analysis, ...withoutAnalysis } = song
+      return { ...saved, song: withoutAnalysis }
+    }
+    if (protectedSongs.has(song.id) || song.analysis?.manualBpm !== undefined || song.analysis?.manualKey !== undefined) return { ...stem, song, sourceSampleRate: originalBuffer.sampleRate, sourceDuration: originalBuffer.duration }
     const { analysis: _analysis, ...withoutAnalysis } = song
-    return { ...stem, song: withoutAnalysis, sourceSampleRate: originalBuffer.sampleRate }
+    return { ...stem, song: withoutAnalysis, sourceSampleRate: originalBuffer.sampleRate, sourceDuration: originalBuffer.duration }
   })
 }
 
@@ -110,12 +116,14 @@ function App() {
   const restoredCorrectionEdits = useRef(new Map<string, { bpmChanged?: boolean, keyChanged?: boolean, manualBpm?: number, manualKey?: KeyInfo }>())
   const [workspaceNameMode, setWorkspaceNameMode] = useState<'new' | 'copy'>()
   const [workspaceName, setWorkspaceName] = useState('')
-  const duration = transport.current?.duration ?? 0
+  const duration = Math.max(transport.current?.duration ?? 0, ...stems.flatMap(stem => sourceClips(stem).map(clip => clip.start + (clip.sourceEnd - clip.sourceStart) / tempoRatio(stem))), stems.some(stem => stem.unavailable) ? 1 : 0)
   const songs = useMemo(() => songsFromStems(stems), [stems])
 
-  async function persistWorkspace(store: WorkspaceStore) {
+  async function persistWorkspace(store: WorkspaceStore, expectedAudio?: { id: string, hash: string }) {
     store.revision ??= 0
-    const response = await fetch('/api/workspaces', { method: 'PUT', headers: { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(store) })
+    const headers: Record<string, string> = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }
+    if (expectedAudio) { headers['X-Expected-Library-Stem'] = expectedAudio.id; headers['X-Expected-Library-Hash'] = expectedAudio.hash }
+    const response = await fetch('/api/workspaces', { method: 'PUT', headers, body: JSON.stringify(store) })
     if (!response.ok) throw new Error(await response.text() || 'Could not save workspace')
     store.revision = (await response.json() as { revision: number }).revision
   }
@@ -149,6 +157,11 @@ function App() {
         const library = await response.json() as { songs: LibrarySong[] }
         const sourceFingerprints: Record<string, string> = {}
         for (const stem of current) {
+          if (stem.unavailable) {
+            const previous = store.workspaces.find(item => item.id === store.active)?.sourceFingerprints?.[stem.libraryStemId!]
+            if (previous) sourceFingerprints[stem.libraryStemId!] = previous
+            continue
+          }
           const libraryStem = library.songs.find(song => song.id === stem.librarySongId)?.stems.find(item => item.id === stem.libraryStemId)
           if (libraryStem?.changed || libraryStem?.missing) throw new Error('Library audio changed since it was loaded. Restore the original audio before saving.')
           const fingerprint = libraryStem?.contentHash
@@ -157,7 +170,10 @@ function App() {
           sourceFingerprints[stem.libraryStemId!] = fingerprint
         }
         const target = snapshot.workspaces.find(item => item.id === snapshot.active)
-        if (target) target.sourceFingerprints = sourceFingerprints
+        if (target) {
+          if (!current.every(stem => sourceFingerprints[stem.libraryStemId!]) && target.sourceFingerprints) throw new Error('Cannot safely update incomplete audio identities while a stem is unavailable.')
+          target.sourceFingerprints = current.every(stem => sourceFingerprints[stem.libraryStemId!]) ? sourceFingerprints : undefined
+        }
         snapshot.revision = workspaceStore.current.revision
         await persistWorkspace(snapshot)
       })
@@ -221,12 +237,13 @@ function App() {
     finally { workspaceBusyRef.current = false; setWorkspaceBusy(false) }
   }
 
-  async function decodeWorkspace(workspace: Workspace) {
+  async function decodeWorkspace(workspace: Workspace, expectedAudio?: { id: string, hash: string }) {
     const context = audio.current ??= new AudioContext()
     meter.current ??= await Meter.create(context, value => { setPeak(value); if (value >= 1) setClipped(true) })
     if (workspace.stems.some(stem => stem.song.tempoMatch?.status === 'applied' || stem.song.keyMatch?.status === 'applied') &&
       workspace.stems.some(stem => !stem.libraryStemId || !workspace.sourceFingerprints?.[stem.libraryStemId])) throw new Error('Saved matched audio identity is incomplete; this workspace was not changed.')
     const fingerprints: Record<string, string> = {}
+    const unavailable = new Map<string, string>()
     if (workspace.stems.length) {
       const response = await fetch('/api/library', { headers: { 'X-Stem-Request': '1' } })
       if (!response.ok) throw new Error('Could not verify library audio')
@@ -234,45 +251,70 @@ function App() {
       for (const stem of workspace.stems) {
         const id = stem.libraryStemId!
         const libraryStem = library.songs.find(song => song.id === stem.librarySongId)?.stems.find(item => item.id === id)
-        if (libraryStem?.changed) throw new Error('Library audio changed since this workspace was saved. Restore the original audio and retry.')
-        if (libraryStem?.missing) throw new Error('Missing stem: ' + stem.name)
+        if (libraryStem?.changed) { unavailable.set(id, 'Changed audio'); continue }
+        if (libraryStem?.missing) { unavailable.set(id, 'Missing'); continue }
         const fingerprint = libraryStem?.contentHash
-        if (!fingerprint) throw new Error('Missing stem: ' + stem.name)
-        if (workspace.sourceFingerprints?.[id] && workspace.sourceFingerprints[id] !== fingerprint) throw new Error('Library audio changed since this workspace was saved. Restore the original audio and retry.')
+        if (!fingerprint) { unavailable.set(id, 'Missing'); continue }
+        if (expectedAudio?.id === id && expectedAudio.hash !== fingerprint) throw new Error('Replacement audio changed since confirmation. Review it again.')
+        const previous = workspace.sourceFingerprints?.[id] ?? 'none'
+        const approvedReplacement = previous !== fingerprint && !!libraryStem.replacementHistory?.includes(previous)
+        if (previous !== 'none' && previous !== fingerprint && !approvedReplacement) { unavailable.set(id, 'Changed audio'); continue }
+        if (approvedReplacement && !stem.clips && !stem.sourceDuration) { unavailable.set(id, 'Original passage duration unknown'); continue }
         fingerprints[id] = fingerprint
       }
     }
     const restored: Stem[] = []
     const restoredSongs = new Map<string, Song>()
     for (const saved of workspace.stems) {
+      const serial = /^stem-(\d+)$/.exec(saved.id)
+      if (serial) stemSerial = Math.max(stemSerial, Number(serial[1]))
+      const reason = unavailable.get(saved.libraryStemId!)
+      if (reason) {
+        const existing = restoredSongs.get(saved.song.id)
+        if (existing && JSON.stringify(existing) !== JSON.stringify(saved.song)) throw new Error('Inconsistent saved song settings: ' + saved.song.name)
+        const song = existing ?? saved.song
+        restoredSongs.set(song.id, song)
+        const buffer = context.createBuffer(1, 1, saved.sourceSampleRate ?? context.sampleRate)
+        restored.push({ ...saved, song, buffer, originalBuffer: buffer, unavailable: { reason, saved } })
+        continue
+      }
       const response = await fetch('/api/library/stems/' + encodeURIComponent(saved.libraryStemId ?? ''), { headers: { 'X-Stem-Request': '1' } })
       if (!response.ok) throw new Error('Missing stem: ' + saved.name)
       const bytes = await response.arrayBuffer()
       if (await audioFingerprint(bytes) !== fingerprints[saved.libraryStemId!]) throw new Error('Library audio changed while opening this workspace. Please retry.')
       const buffer = await context.decodeAudioData(bytes)
       loadedFingerprints.current.set(buffer, fingerprints[saved.libraryStemId!])
-      if (saved.clips?.some(clip => clip.sourceEnd > buffer.duration)) throw new Error('Stem is too short for a saved passage: ' + saved.name)
       const existing = restoredSongs.get(saved.song.id)
       if (existing && JSON.stringify(existing) !== JSON.stringify(saved.song)) throw new Error('Inconsistent saved song settings: ' + saved.song.name)
       const song = existing ?? saved.song
       restoredSongs.set(song.id, song)
-      restored.push({ ...saved, song, buffer, originalBuffer: buffer })
-      const serial = /^stem-(\d+)$/.exec(saved.id)
-      if (serial) stemSerial = Math.max(stemSerial, Number(serial[1]))
+      const clips = saved.clips ?? (saved.sourceDuration && Math.abs(saved.sourceDuration - buffer.duration) > 1e-8
+        ? [{ start: saved.song.offset, sourceStart: 0, sourceEnd: saved.sourceDuration }] : undefined)
+      restored.push({ ...saved, clips, song, buffer, originalBuffer: buffer })
     }
     if (restored.length) {
       const response = await fetch('/api/library', { headers: { 'X-Stem-Request': '1' } })
       if (!response.ok) throw new Error('Could not verify library audio')
       const library = await response.json() as { songs: LibrarySong[] }
       if (restored.some(stem => {
+        if (stem.unavailable) return false
         const item = library.songs.find(song => song.id === stem.librarySongId)?.stems.find(item => item.id === stem.libraryStemId)
         return item?.missing || item?.changed || item?.contentHash !== fingerprints[stem.libraryStemId!]
       })) throw new Error('Library audio changed while opening this workspace. Please retry.')
     }
     const groups = songsFromStems(restored)
     const reference = groups[0]
+    const missingSongs = new Set(restored.filter(stem => stem.unavailable).map(stem => stem.song.id))
     for (const song of groups) {
       const group = restored.filter(stem => stem.song.id === song.id)
+      const matchingNeedsMissing = (song.tempoMatch?.status === 'applied' && (missingSongs.has(song.id) || missingSongs.has(song.tempoMatch.referenceId))) ||
+        (song.keyMatch?.status === 'applied' && (missingSongs.has(song.id) || missingSongs.has(song.keyMatch.referenceId) || missingSongs.has(song.keyMatch.targetSongId)))
+      if (group.some(stem => stem.unavailable) || matchingNeedsMissing) {
+        if (song.tempoMatch?.status === 'applied' || song.keyMatch?.status === 'applied') {
+          for (const stem of group) if (!stem.unavailable) stem.unavailable = { reason: 'Matching requires missing audio', saved: workspace.stems.find(saved => saved.id === stem.id)! }
+        }
+        continue
+      }
       if (song.tempoMatch?.status === 'processing' || song.keyMatch?.status === 'processing') throw new Error('Saved processing is incomplete for ' + song.name)
       const tempo = song.tempoMatch?.status === 'applied' ? song.tempoMatch : undefined
       const key = song.keyMatch?.status === 'applied' ? song.keyMatch : undefined
@@ -388,6 +430,42 @@ function App() {
       setWorkspaceRecovery('')
       workspaceStore.current = next; setWorkspaceId(id); workspaceDirty.current = false; setWorkspaceStatus('Saved')
     } catch (error) { const message = 'Could not open workspace: ' + String(error); setWorkspaceStatus(message); if (workspaceRecovery) setWorkspaceRecovery(message) }
+    finally { workspaceBusyRef.current = false; setWorkspaceBusy(false) }
+  }
+
+  async function resolveUnknownPassage(stem: Stem) {
+    if (workspaceBusyRef.current || stem.unavailable?.reason !== 'Original passage duration unknown' || !stem.libraryStemId) return
+    workspaceBusyRef.current = true; setWorkspaceBusy(true)
+    try {
+      await workspaceQueue.current
+      if (workspaceHasChanges(stemsRef.current) && !await saveWorkspace()) return
+      const response = await fetch('/api/library', { headers: { 'X-Stem-Request': '1' } })
+      if (!response.ok) throw new Error('Could not verify library audio')
+      const library = await response.json() as { songs: LibrarySong[] }
+      const libraryStem = library.songs.find(song => song.id === stem.librarySongId)?.stems.find(item => item.id === stem.libraryStemId)
+      const active = workspaceStore.current.workspaces.find(item => item.id === workspaceStore.current.active)
+      const previous = active?.sourceFingerprints?.[stem.libraryStemId] ?? 'none'
+      if (!active || !libraryStem?.contentHash || libraryStem.missing || libraryStem.changed || !libraryStem.replacementHistory?.includes(previous)) throw new Error('The replacement audio changed. Refresh and try again.')
+      const audioResponse = await fetch('/api/library/stems/' + encodeURIComponent(stem.libraryStemId), { headers: { 'X-Stem-Request': '1' } })
+      if (!audioResponse.ok) throw new Error('Could not open replacement audio')
+      const bytes = await audioResponse.arrayBuffer()
+      if (await audioFingerprint(bytes) !== libraryStem.contentHash) throw new Error('Replacement audio changed while loading. Try again.')
+      const buffer = await audio.current!.decodeAudioData(bytes)
+      if (!window.confirm('The original passage length for ' + stem.name + ' is unknown. Use the entire replacement audio (' + buffer.duration.toFixed(2) + ' seconds) in this workspace? The original range cannot be recovered from the saved data. Other workspaces will not be changed.')) return
+      const next: WorkspaceStore = { ...workspaceStore.current, workspaces: workspaceStore.current.workspaces.map(item => item.id !== active.id ? item : {
+        ...item,
+        sourceFingerprints: item.sourceFingerprints ? { ...item.sourceFingerprints, [stem.libraryStemId!]: libraryStem.contentHash! } : undefined,
+        stems: item.stems.map(saved => saved.id !== stem.id ? saved : { ...saved, sourceDuration: buffer.duration, sourceSampleRate: buffer.sampleRate,
+          clips: [{ start: saved.song.offset, sourceStart: 0, sourceEnd: buffer.duration }] }),
+      }) }
+      const resolved = next.workspaces.find(item => item.id === active.id)!
+      const expected = { id: stem.libraryStemId, hash: libraryStem.contentHash }
+      const restored = await decodeWorkspace(resolved, expected)
+      await persistWorkspace(next, expected)
+      workspaceStore.current = next; setWorkspaceList(next.workspaces)
+      activateWorkspace(restored)
+      workspaceDirty.current = false; workspaceSaveError.current = ''; setWorkspaceStatus('Saved')
+    } catch (error) { setWorkspaceStatus('Could not resolve passage: ' + String(error)) }
     finally { workspaceBusyRef.current = false; setWorkspaceBusy(false) }
   }
 
@@ -727,6 +805,7 @@ function App() {
       if (!songMap.has(stem.song.id)) songMap.set(stem.song.id, stem.song)
     }
     for (const song of songMap.values()) {
+      if (current.some(stem => stem.song.id === song.id && stem.unavailable)) continue
       const fingerprint = songFingerprint(current, song)
       if (current.filter(stem => stem.song.id === song.id).every(stem => stem.librarySongId && stem.librarySongId === current.find(item => item.song.id === song.id)?.librarySongId)) continue
       if (song.analysis?.fingerprint === fingerprint) continue
@@ -1392,6 +1471,15 @@ function App() {
       {stems.some(stem => !stem.libraryStemId) && <button disabled={!!loading || separating} onClick={() => void importTimelineFiles()}>Import timeline files to library</button>}
       <span aria-live="polite">{workspaceStatus}</span>
     </section>
+    {stems.some(stem => stem.unavailable) && <div role="alert">
+      {stems.some(stem => stem.unavailable?.reason === 'Changed audio') ? 'Library audio changed since this workspace was saved. ' : ''}
+      Some audio is unavailable. Saved passages remain in the workspace. Restore the audio in the library, then{' '}
+      <button onClick={() => void switchWorkspace(workspaceId)}>Retry</button>.
+      {stems.filter(stem => stem.unavailable?.reason === 'Original passage duration unknown').map(stem => <p key={stem.id}>
+        The original passage length for {stem.name} is unknown.{' '}
+        <button onClick={() => void resolveUnknownPassage(stem)}>Use full replacement for {stem.name}</button>
+      </p>)}
+    </div>}
     {workspaceNameMode && <dialog ref={node => { if (node && !node.open) node.showModal() }} aria-label={workspaceNameMode === 'copy' ? 'Save workspace as' : 'New workspace'} onCancel={() => setWorkspaceNameMode(undefined)}>
       <form onSubmit={event => { event.preventDefault(); void newWorkspace(workspaceNameMode === 'copy', workspaceName) }}>
         <h2>{workspaceNameMode === 'copy' ? 'Save workspace as' : 'New workspace'}</h2>
@@ -1401,7 +1489,7 @@ function App() {
     </dialog>}
     <Separation busy={separating || !!loading} setBusy={setSeparating} onSaved={() => setLibraryRevision(value => value + 1)} />
     <Library busy={separating || !!loading} add={addLibrary} revision={libraryRevision} onSongs={receiveLibrarySongs} retry={libraryRetry} onCorrection={queueCorrection} />
-    {analysisRestoreWarning && <p role="alert">{analysisRestoreWarning}</p>}
+    {analysisRestoreWarning && !stems.some(stem => stem.unavailable) && <p role="alert">{analysisRestoreWarning}</p>}
     {Object.entries(correctionFailures).map(([id, message]) => <p role="alert" key={id}>
       Unsaved library correction for {librarySongsRef.current.find(song => song.id === id)?.name ?? 'song'}: {message}.{' '}
       <button onClick={() => void persistCorrection(id).catch(() => {})}>Retry correction save</button>
