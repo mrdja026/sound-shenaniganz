@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from 'react'
 import type { KeyMatchScope, Song, Stem } from './Mixer'
+import { proposedBeatOffset } from './clipMapping'
 import {
   KEY_OPTIONS, effectiveBpm, effectiveKey, keyByLabel,
   type KeyInfo, type SongAnalysis,
@@ -132,7 +133,7 @@ function KeyMatchSection({ song, stems, reference, onApplyKeyMatch, onRevertKeyM
 }
 
 function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm, stems,
-  onManualBpm, onManualKey, onRetry, onMatchTempo, onRevertTempo,
+  onManualBpm, onManualKey, onRetry, onMatchTempo, onRevertTempo, onAlign,
   onApplyKeyMatch, onRevertKeyMatch }: {
   song: Song
   analysis?: SongAnalysis
@@ -145,6 +146,7 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
   onRetry: (songId: string) => void
   onMatchTempo: (songId: string) => void
   onRevertTempo: (songId: string) => void
+  onAlign: (songId: string, offset: number) => void
   onApplyKeyMatch: (plan: KeyMatchPlan) => void
   onRevertKeyMatch: (songId: string) => void
 }) {
@@ -154,6 +156,9 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
   const manual = analysis?.manualBpm !== undefined || analysis?.manualKey !== undefined
   const tempoMatch = song.tempoMatch
   const ratio = bpm !== null && referenceBpm !== null && bpm > 0 ? referenceBpm / bpm : null
+  const aligned = !isReference ? proposedBeatOffset(song, referenceSong, stems) : null
+  const movement = aligned === null ? 0 : aligned - song.offset
+  const canAlign = aligned !== null && !stems.some(stem => stem.song.id === song.id && stem.clips?.some(clip => clip.start + movement < -1e-8))
   const [open, setOpen] = useState(true)
   const working = !analysis || analysis.status === 'analyzing' ||
     tempoMatch?.status === 'processing' || song.keyMatch?.status === 'processing'
@@ -179,7 +184,6 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
         </small>}
     </summary>
     <div className="analysis-body">
-    {stems.some(stem => stem.clips) && <p className="analysis-warning">Tempo and key matching are unavailable while the timeline contains edited passages.</p>}
     {(!analysis || analysis.status === 'analyzing') &&
       <p className="analysis-status">Analyzing {song.name}…</p>}
     {analysis?.status === 'failed' && <>
@@ -293,6 +297,11 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
         </>}
       </>}
     </div>}
+    {!isReference && aligned !== null && <div className="analysis-match">
+      <small>Beat alignment</small><span>Proposed movement: {movement >= 0 ? '+' : ''}{movement.toFixed(3)} s</span>
+      {!canAlign && <span>Cannot move passages before the start of the timeline.</span>}
+      <button className="analysis-action" aria-label={'Apply beat alignment for ' + song.name} disabled={!canAlign || working} onClick={() => onAlign(song.id, aligned)}>Apply beat alignment</button>
+    </div>}
     {analysis?.status === 'ready' && result &&
       <KeyMatchSection song={song} stems={stems} reference={referenceSong}
         onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />}
@@ -301,7 +310,7 @@ function AnalysisCard({ song, analysis, isReference, referenceSong, referenceBpm
 }
 
 export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
-  onMatchTempo, onRevertTempo, onApplyKeyMatch, onRevertKeyMatch }: {
+  onMatchTempo, onRevertTempo, onApplyKeyMatch, onRevertKeyMatch, onAlign }: {
   songs: Song[]
   stems: Stem[]
   onManualBpm: (songId: string, value: number | undefined) => void
@@ -309,6 +318,7 @@ export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
   onRetry: (songId: string) => void
   onMatchTempo: (songId: string) => void
   onRevertTempo: (songId: string) => void
+  onAlign: (songId: string, offset: number) => void
   onApplyKeyMatch: (plan: KeyMatchPlan) => void
   onRevertKeyMatch: (songId: string) => void
 }) {
@@ -334,6 +344,7 @@ export function AnalysisPanel({ songs, stems, onManualBpm, onManualKey, onRetry,
         stems={stems}
         onManualBpm={onManualBpm} onManualKey={onManualKey} onRetry={onRetry}
         onMatchTempo={onMatchTempo} onRevertTempo={onRevertTempo}
+        onAlign={onAlign}
         onApplyKeyMatch={onApplyKeyMatch} onRevertKeyMatch={onRevertKeyMatch} />)}
     </div>
   </details>
