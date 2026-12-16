@@ -42,7 +42,7 @@ export function validProjects(value: any): boolean {
           !finite(track.semitones, -12, 12)))) return false
       for (const section of track.sections) {
         if (!section || typeof section.id !== 'string' || !finite(section.start, 0, 1e6) || !finite(section.a, 0, 1e6) || !finite(section.b, 0, 1e6) ||
-          section.b <= section.a || !section.on || !STEMS.every(stem => typeof section.on[stem] === 'boolean')) return false
+          section.b <= section.a || (section.part !== undefined && !STEMS.includes(section.part)) || !section.on || !STEMS.every(stem => typeof section.on[stem] === 'boolean')) return false
       }
     }
   }

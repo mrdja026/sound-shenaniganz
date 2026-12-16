@@ -222,10 +222,19 @@ test('the rendered sound matches the sections, and a cut alone changes nothing',
     const bass = await render(solo)
     const late = build(); late.tracks[0].sections[0].start = 4
     const shifted = await render(late)
+    // The first second of the vocals, pasted over 4 to 5 s.
+    const pasted = build(), track = pasted.tracks[0], board = model.copyTargets(pasted, [{ track, stem: 'vocals', from: 0, to: 2 }], true)
+    model.pasteClips(pasted, board, 8, () => track)
+    const overlay = await render(pasted)
+    track.sections[0].on = { ...model.INSTRUMENTAL }
+    const partOnly = await render(pasted)
+    let outside = 0
+    for (let i = 0; i < whole.length; i++) if (i < 4 * 44100 - 500 || i > 5 * 44100 + 500) outside = Math.max(outside, Math.abs(whole[i] - overlay[i]))
     let offset = 0
     for (let i = 0; i < whole.length - 1000; i += 7) if (i > 1000) offset = Math.max(offset, Math.abs(whole[i] - shifted[i + 88200]))
     return { difference, seconds: whole.length / 44100, vocalsFirst: power(mixed, 440, 1, 3), drumsFirst: power(mixed, 100, 1, 3), vocalsSecond: power(mixed, 440, 5, 7), drumsSecond: power(mixed, 100, 5, 7),
-      muted: muted.reduce((a: number, b: number) => Math.max(a, Math.abs(b)), 0), bass: power(bass, 60, 1, 3), vocalsInSolo: power(bass, 440, 1, 3), offset }
+      muted: muted.reduce((a: number, b: number) => Math.max(a, Math.abs(b)), 0), bass: power(bass, 60, 1, 3), vocalsInSolo: power(bass, 440, 1, 3), offset,
+      outside, vocalsThere: power(overlay, 440, 4.1, 4.9), drumsThere: power(overlay, 100, 4.1, 4.9), partAlone: power(partOnly, 440, 4.1, 4.9), vocalsElsewhere: power(partOnly, 440, 1, 3) }
   })
   expect(result.seconds).toBeCloseTo(8, 3)
   expect(result.difference).toBeLessThan(1e-4)
@@ -237,6 +246,12 @@ test('the rendered sound matches the sections, and a cut alone changes nothing',
   expect(result.bass).toBeCloseTo(0.1465, 2)
   expect(result.vocalsInSolo).toBeLessThan(0.001)
   expect(result.offset).toBeLessThan(1e-4)
+  // A pasted stem replaces the original, it is not added to it, and nothing else changes.
+  expect(result.outside).toBeLessThan(1e-4)
+  expect(result.vocalsThere).toBeCloseTo(0.293, 2)
+  expect(result.drumsThere).toBeCloseTo(0.293, 2)
+  expect(result.partAlone).toBeCloseTo(0.293, 2)
+  expect(result.vocalsElsewhere).toBeLessThan(0.001)
 })
 
 test('plays, follows the position, reacts while playing and pauses', async ({ page }) => {
@@ -477,6 +492,167 @@ test('a wrong song key is fixed in its menu and the mix follows it', async ({ pa
   await expect(page.locator('#key')).toHaveText('E min')
   await fix('Studio riff', 'Use the measured key')
   await expect(card(page, 'Studio riff')).toContainText('D min')
+})
+
+test('a section stays under the mouse while it is dragged past the end of the mix', async ({ page }) => {
+  await makeSong('Studio far')
+  await ready(page, 'Studio far')
+  await card(page, 'Studio far').getByRole('button', { name: 'Add to mix' }).click()
+  await settled(page)
+  const clip = page.locator('.songrow .clip').first(), box = (await clip.boundingBox())!
+  await page.mouse.move(box.x + 30, box.y + 40)
+  await page.mouse.down()
+  for (const distance of [120, 260, 60]) {
+    await page.mouse.move(box.x + 30 + distance, box.y + 40, { steps: 5 })
+    const now = (await clip.boundingBox())!
+    expect(Math.abs(now.x - box.x - distance)).toBeLessThan(7)
+    expect(now.width).toBeCloseTo(box.width, 0)
+  }
+  await page.mouse.up()
+})
+
+const clipOf = (page: Page, row: string, index: number) => page.locator(row + ' .clip').nth(index)
+async function drag(page: Page, from: [number, number], to: [number, number], keys: string[] = []) {
+  for (const key of keys) await page.keyboard.down(key)
+  await page.mouse.move(...from)
+  await page.mouse.down()
+  await page.mouse.move(...to, { steps: 8 })
+  await page.mouse.up()
+  for (const key of keys) await page.keyboard.up(key)
+}
+const tracks = async () => (await saved()).tracks as { songId: string, sections: { start: number, a: number, b: number, part?: string, on: Record<string, boolean> }[] }[]
+const inOrder = <T extends { start: number }>(list: T[]) => [...list].sort((a, b) => a.start - b.start)
+
+test('copies a section and pastes it several times in a row at the red line', async ({ page }) => {
+  await makeSong('Studio copy')
+  await ready(page, 'Studio copy')
+  await card(page, 'Studio copy').getByRole('button', { name: 'Add to mix' }).click()
+  await expect(page.locator('#paste')).toBeDisabled()
+  await seekBar(page, 3)
+  await page.keyboard.press('s')
+  await seekBar(page, 5)
+  await page.keyboard.press('s')
+  await settled(page)
+  // Bars 3 and 4 of the mix, pasted from bar 9 on: the part that was there is replaced.
+  await clipOf(page, '.songrow', 1).click()
+  await page.keyboard.press('Meta+c')
+  await expect(page.locator('#paste')).toBeEnabled()
+  await seekBar(page, 9)
+  await page.keyboard.press('Meta+v')
+  await expect(page.locator('#pos b')).toHaveText('11.1')
+  await page.keyboard.press('Meta+v')
+  await expect(page.locator('#pos b')).toHaveText('13.1')
+  await settled(page)
+  const list = inOrder((await tracks())[0].sections)
+  expect(list.map(item => Math.round(item.start * 1000) / 1000)).toEqual([3, 8, 16, 32, 40, 48])
+  expect(list[3].a).toBeCloseTo(list[1].a, 6)
+  expect(list[4].b).toBeCloseTo(list[1].b, 6)
+  // The song goes on after the pasted parts exactly where it would have been.
+  expect(list[5].a).toBeCloseTo(0.5 + (48 - 4) / 2, 6)
+  // One undo per paste.
+  await page.keyboard.press('Meta+z')
+  await page.keyboard.press('Meta+z')
+  await settled(page)
+  expect((await tracks())[0].sections).toHaveLength(3)
+  // Cut takes it out, and paste brings it back.
+  await clipOf(page, '.songrow', 1).click()
+  await page.keyboard.press('Meta+x')
+  await settled(page)
+  expect((await tracks())[0].sections).toHaveLength(2)
+  await seekBar(page, 3)
+  await page.locator('#paste').click()
+  await settled(page)
+  expect(inOrder((await tracks())[0].sections)[1]).toMatchObject({ start: 8 })
+})
+
+test('copies only one stem, which plays instead of the original until it is moved or deleted', async ({ page }) => {
+  await makeSong('Studio stems')
+  await ready(page, 'Studio stems')
+  await card(page, 'Studio stems').getByRole('button', { name: 'Add to mix' }).click()
+  await page.locator('.songrow .chev').click()
+  await settled(page)
+  const beat = await beatWidth(page), drums = (await page.locator('.stem[data-stem=drums] .lane').boundingBox())!
+  // Shift + drag over bars 3 and 4 of the drums.
+  await drag(page, [drums.x + 8 * beat + 3, drums.y + 15], [drums.x + 16 * beat - 3, drums.y + 15], ['Shift'])
+  await expect(page.locator('.range')).toHaveCount(1)
+  await expect(page.locator('#mix')).toContainText('Selected: bars 3 to 4, Drums')
+  await page.keyboard.press('Meta+c')
+  await seekBar(page, 9)
+  await page.keyboard.press('Meta+v')
+  await settled(page)
+  let list = (await tracks())[0].sections
+  expect(list).toHaveLength(2)
+  const part = list.find(item => item.part)!
+  expect(part).toMatchObject({ part: 'drums', start: 32 })
+  expect(part.a).toBeCloseTo(0.5 + (8 - 4) / 2, 6)
+  expect(part.b - part.a).toBeCloseTo(4, 6)
+  // Only the drums are different there; the bass row still has one section.
+  await expect(page.locator('.stem[data-stem=drums] .clip')).toHaveCount(2)
+  await expect(page.locator('.stem[data-stem=bass] .clip')).toHaveCount(1)
+  // It moves on its own, and the song stays where it is.
+  const box = (await page.locator('.stem[data-stem=drums] .clip.part').boundingBox())!
+  await drag(page, [box.x + 30, box.y + 15], [box.x + 30 + 4 * beat, box.y + 15])
+  await settled(page)
+  list = (await tracks())[0].sections
+  expect(list.find(item => item.part)!.start).toBeCloseTo(36, 6)
+  expect(list.find(item => !item.part)!.start).toBeCloseTo(3, 6)
+  // Delete removes only the pasted drums.
+  await page.keyboard.press('Delete')
+  await settled(page)
+  list = (await tracks())[0].sections
+  expect(list).toHaveLength(1)
+  expect(list[0].on.drums).toBe(true)
+  // Delete on an ordinary section in a stem row turns off that stem only.
+  await clipOf(page, '.stem[data-stem=bass]', 0).click()
+  await page.keyboard.press('Delete')
+  await settled(page)
+  list = (await tracks())[0].sections
+  expect(list).toHaveLength(1)
+  expect(list[0].on).toMatchObject({ bass: false, drums: true, vocals: true })
+})
+
+test('copies several sections across tracks with the same distance, and Option + drag makes a copy', async ({ page }) => {
+  await makeSong('Studio low')
+  await makeSong('Studio high')
+  await ready(page, 'Studio low', 'Studio high')
+  await card(page, 'Studio low').getByRole('button', { name: 'Add to mix' }).click()
+  await card(page, 'Studio high').getByRole('button', { name: 'Add to mix' }).click()
+  await settled(page)
+  const beat = await beatWidth(page), lanes = page.locator('.songrow .lane')
+  const low = (await lanes.nth(0).boundingBox())!, high = (await lanes.nth(1).boundingBox())!
+  // A range over both songs, bars 2 and 3.
+  await drag(page, [low.x + 4 * beat + 3, low.y + 40], [high.x + 12 * beat - 3, high.y + 40], ['Shift'])
+  await expect(page.locator('.range')).toHaveCount(2)
+  await page.keyboard.press('Meta+c')
+  await seekBar(page, 17)
+  await page.keyboard.press('Meta+v')
+  await settled(page)
+  for (const track of await tracks()) {
+    const added = inOrder(track.sections).at(-1)!
+    expect(added.start).toBeCloseTo(64, 6)
+    expect(added.b - added.a).toBeCloseTo(4, 6)
+  }
+  // Both pasted sections are selected and move together.
+  await expect(page.locator('#mix')).toContainText('2 sections selected')
+  await page.keyboard.press('Shift+ArrowRight')
+  await settled(page)
+  for (const track of await tracks()) expect(inOrder(track.sections).at(-1)!.start).toBeCloseTo(65, 6)
+  // Shift + click takes one of them out of the selection.
+  await page.keyboard.down('Shift')
+  await page.locator('.songrow').nth(1).locator('.clip').last().click()
+  await page.keyboard.up('Shift')
+  await page.keyboard.press('Delete')
+  await settled(page)
+  expect((await tracks()).map(track => track.sections.length)).toEqual([1, 2])
+  // Option + drag leaves the original in place.
+  const last = (await page.locator('.songrow').nth(1).locator('.clip').last().boundingBox())!, wide = await beatWidth(page)
+  await drag(page, [last.x + 20, last.y + 40], [last.x + 20 + 8 * wide, last.y + 40], ['Alt'])
+  await settled(page)
+  const copies = inOrder((await tracks())[1].sections)
+  expect(copies).toHaveLength(3)
+  expect(copies[1].start).toBeCloseTo(65, 6)
+  expect(copies[2].start).toBeCloseTo(73, 6)
+  expect(copies[2].a).toBeCloseTo(copies[1].a, 6)
 })
 
 test('a song goes to the Trash with a warning, and its track leaves the mix', async ({ page }) => {

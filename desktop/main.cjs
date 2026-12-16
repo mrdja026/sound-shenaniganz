@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, session, shell } = require('electron')
+const { app, BrowserWindow, dialog, session, shell, Menu } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { startServer, stopProcessors } = require('./server.cjs')
@@ -49,7 +49,23 @@ async function openWindow() {
   await window.loadURL(origin + (process.env.SHENANIGANZ_CLASSIC === '1' ? '/' : '/studio.html'))
 }
 
+// The Edit menu works on the mix. In a text field it does what it always does.
+function setMenu() {
+  const edit = (label, name, accelerator) => ({ label, accelerator, id: 'edit-' + name, click: async (_item, window) => {
+    const page = window?.webContents
+    if (!page) return
+    const done = await page.executeJavaScript(`window.studioEdit ? window.studioEdit('${name}') : false`).catch(() => false)
+    if (!done) page[name]()
+  } })
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []), { role: 'fileMenu' },
+    { label: 'Edit', submenu: [edit('Undo', 'undo', 'CmdOrCtrl+Z'), edit('Redo', 'redo', 'Shift+CmdOrCtrl+Z'), { type: 'separator' },
+      edit('Cut', 'cut', 'CmdOrCtrl+X'), edit('Copy', 'copy', 'CmdOrCtrl+C'), edit('Paste', 'paste', 'CmdOrCtrl+V'), { type: 'separator' }, { role: 'selectAll' }] },
+    { role: 'viewMenu' }, { role: 'windowMenu' },
+  ]))
+}
 app.whenReady().then(async () => {
+  setMenu()
   const processorDir = app.isPackaged ? path.join(process.resourcesPath, 'processor') : path.resolve('media/desktop-build/processor')
   const ffmpegDir = app.isPackaged ? path.join(process.resourcesPath, 'ffmpeg') : path.resolve('media/desktop-ffmpeg')
   const data = app.getPath('userData')

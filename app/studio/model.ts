@@ -12,7 +12,9 @@ export const MIN_BEATS = 0.25
 
 export type Channel = { volume: number, muted: boolean, solo: boolean }
 export type Stems = Record<StemKey, boolean>
-export type Section = { id: string, start: number, a: number, b: number, on: Stems }
+// A section with a part belongs to one stem only. It lies over the song and plays instead of that stem,
+// so moving or deleting it brings the original back.
+export type Section = { id: string, start: number, a: number, b: number, on: Stems, part?: StemKey }
 export type Track = Channel & { id: string, songId: string, color: number, open: boolean, stems: Record<StemKey, Channel>, sections: Section[],
   // sync: follows the tempo of the mix. tempo: the real tempo of the song, copied from the library.
   // auto: shifts to a key that fits the mix. semitones: the shift chosen by hand when auto is off.
@@ -23,6 +25,7 @@ export type LibrarySong = { id: string, name: string, artist?: string, duration?
 
 const perStem = <T>(value: (stem: StemKey) => T) => Object.fromEntries(STEMS.map(stem => [stem, value(stem)])) as Record<StemKey, T>
 export const ALL = perStem(() => true)
+export const only = (stem: StemKey) => perStem(item => item === stem)
 export const VOCALS = perStem(stem => stem === 'vocals')
 export const INSTRUMENTAL = perStem(stem => stem !== 'vocals')
 export const newId = () => crypto.randomUUID()
@@ -170,15 +173,15 @@ export function addSong(project: Project, song: LibrarySong, duration: number, a
 // Changes a tempo or SYNC. Sections that touch stay together, and the others keep their place in the mix.
 // Songs returned by align are put back on the bar lines.
 export function retime(project: Project, work: () => void, align: (track: Track) => LibrarySong | undefined = () => undefined) {
-  const before = project.tracks.map(track => {
+  const before = project.tracks.flatMap(track => [undefined, ...STEMS].map(part => {
     const groups: Section[][] = []
-    for (const section of [...track.sections].sort((a, b) => a.start - b.start)) {
+    for (const section of track.sections.filter(item => item.part === part).sort((a, b) => a.start - b.start)) {
       const last = groups.at(-1)?.at(-1)
       if (last && Math.abs(sectionEnd(project, track, last) - section.start) < 1e-3) groups.at(-1)!.push(section)
       else groups.push([section])
     }
     return { track, groups, rate: mixBpm(project) / speed(project, track) }
-  })
+  }))
   work()
   for (const { track, groups, rate } of before) {
     const song = align(track)
@@ -234,15 +237,107 @@ export const findSection = (project: Project, id: string | null) => {
   return null
 }
 
-export function splitAt(project: Project, track: Track, beat: number) {
-  const section = track.sections.find(item => beat > item.start + MIN_BEATS && beat < sectionEnd(project, track, item) - MIN_BEATS)
+// Splits the song, or the separate part of one stem when there is one under the line.
+export function splitAt(project: Project, track: Track, beat: number, stem?: StemKey, guard = MIN_BEATS) {
+  const under = track.sections.filter(item => beat > item.start + guard && beat < sectionEnd(project, track, item) - guard)
+  const section = under.find(item => stem && item.part === stem) ?? under.find(item => !item.part)
   if (!section) return null
   const middle = section.a + toSeconds(project, beat - section.start) * speed(project, track)
-  const right: Section = { id: newId(), start: beat, a: middle, b: section.b, on: { ...section.on } }
+  const right: Section = { ...section, id: newId(), start: beat, a: middle, on: { ...section.on } }
   section.b = middle
   track.sections.push(right)
   return right
 }
+
+function crop(project: Project, track: Track, section: Section, from: number, to: number): Section | null {
+  const end = sectionEnd(project, track, section), start = Math.max(section.start, from), stop = Math.min(end, to), rate = speed(project, track)
+  if (stop - start < 1e-4) return null
+  const a = section.a + toSeconds(project, start - section.start) * rate
+  return { ...section, on: { ...section.on }, start, a, b: stop === end ? section.b : a + toSeconds(project, stop - start) * rate }
+}
+const overlaps = (project: Project, track: Track, section: Section, from: number, to: number) =>
+  section.start < to - 1e-6 && sectionEnd(project, track, section) > from + 1e-6
+// Makes room between two beats. Sections that reach over the edges are shortened.
+export function erase(project: Project, track: Track, from: number, to: number, hit: (section: Section) => boolean) {
+  track.sections = track.sections.flatMap(section => {
+    if (!hit(section) || !overlaps(project, track, section, from, to)) return [section]
+    const left = crop(project, track, section, -Infinity, from), right = crop(project, track, section, to, Infinity)
+    return [left, right && { ...right, id: left ? newId() : section.id }].filter((piece): piece is Section => !!piece && sectionBeats(project, track, piece) > 0.02)
+  })
+}
+// What is really heard from one stem: the song, with the separate parts laid over it.
+export function stemPieces(project: Project, track: Track, stem: StemKey) {
+  const parts = track.sections.filter(section => section.part === stem)
+  let song = track.sections.filter(section => !section.part && section.on[stem])
+  for (const part of parts) {
+    const end = sectionEnd(project, track, part)
+    song = song.flatMap(section => overlaps(project, track, section, part.start, end)
+      ? [crop(project, track, section, -Infinity, part.start), crop(project, track, section, end, Infinity)].filter((piece): piece is Section => !!piece) : [section])
+  }
+  return [...song, ...parts].sort((a, b) => a.start - b.start)
+}
+
+// Something chosen on the screen: a piece of a whole song, or of one stem when stem is set.
+export type Target = { track: Track, stem: StemKey | null, from: number, to: number, section?: Section }
+type Clip = { track: Omit<Track, 'sections'>, stem: StemKey | null, from: number, to: number, rate: number, sections: Section[] }
+export type Clipboard = { length: number, clips: Clip[] }
+const beatRate = (project: Project, track: Track) => mixBpm(project) / speed(project, track)
+
+// With snap on, the copy remembers its place relative to the nearest beat, so a song that starts between beats stays in time.
+export function copyTargets(project: Project, targets: Target[], snap: boolean): Clipboard | null {
+  if (!targets.length) return null
+  const first = Math.min(...targets.map(item => item.from)), last = Math.max(...targets.map(item => item.to)), origin = snap ? Math.round(first) : first
+  const clips = targets.map(({ track, stem, from, to }): Clip => {
+    const source = stem ? stemPieces(project, track, stem) : track.sections, sections: Section[] = []
+    for (const section of source) {
+      const piece = crop(project, track, section, from, to), before = sections.at(-1)
+      if (!piece) continue
+      if (stem) Object.assign(piece, { part: stem, on: only(stem) })
+      // Cuts that are not heard are not copied either.
+      if (stem && before && Math.abs(sectionEnd(project, track, before) - piece.start) < 1e-3 && Math.abs(before.b - piece.a) < 1e-3) before.b = piece.b
+      else sections.push(piece)
+    }
+    const { sections: _, ...rest } = track
+    return { track: structuredClone(rest), stem, from: from - origin, to: to - origin, rate: beatRate(project, track), sections }
+  }).filter(clip => clip.sections.length)
+  for (const clip of clips) for (const section of clip.sections) section.start -= origin
+  return clips.length ? { length: snap ? Math.max(1, Math.round(last) - origin) : last - origin, clips } : null
+}
+export type Placed = { track: Track, stem: StemKey | null, section: Section }
+// Puts the copy at a beat. Whatever was there is replaced: the whole song, or only the same stem.
+export function pasteClips(project: Project, board: Clipboard, at: number, trackFor: (clip: Clip) => Track, replace = true) {
+  const placed: Placed[] = []
+  for (const clip of board.clips) {
+    const track = trackFor(clip), scale = beatRate(project, track) / clip.rate, place = (beat: number) => at + clip.from + (beat - clip.from) * scale
+    const added = clip.sections.flatMap(section => {
+      const copy = crop(project, track, { ...section, start: place(section.start) }, 0, Infinity)
+      return copy ? [{ ...copy, id: newId() }] : []
+    })
+    if (replace) clear(project, track, clip.stem, place(clip.from), place(clip.to))
+    track.sections.push(...added)
+    for (const section of added) placed.push({ track, stem: clip.stem, section })
+  }
+  return placed
+}
+export const clear = (project: Project, track: Track, stem: StemKey | null, from: number, to: number, keep: Section[] = []) =>
+  erase(project, track, from, to, section => !keep.includes(section) && (!stem || section.part === stem))
+export function removeTargets(project: Project, targets: Target[]) {
+  for (const { track, stem, from, to, section } of targets) {
+    if (!stem) clear(project, track, null, from, to)
+    else if (section?.part) track.sections = track.sections.filter(item => item !== section)
+    else if (section) section.on[stem] = false
+    else {
+      clear(project, track, stem, from, to)
+      for (const edge of [from, to]) {
+        const under = track.sections.find(item => !item.part && item.on[stem] && edge > item.start && edge < sectionEnd(project, track, item))
+        if (under) splitAt(project, track, edge, undefined, 1e-3)
+      }
+      for (const item of track.sections) if (!item.part && item.start > from - 2e-3 && sectionEnd(project, track, item) < to + 2e-3) item.on[stem] = false
+    }
+  }
+  project.tracks = project.tracks.filter(track => track.sections.length)
+}
+
 
 // A section moves freely and only sticks when the song's own downbeat comes close to a line of the mix.
 // A small offset that was set by ear is kept, so moving the section further does not undo it.
@@ -256,25 +351,27 @@ export function magnet(project: Project, track: Track, song: LibrarySong | undef
   return Math.abs(near - target) <= reach ? Math.max(0, near) : target
 }
 
-// Moves one section, or a whole track, and stops at its neighbours. Returns how far it really went.
-export function shift(project: Project, track: Track, section: Section | undefined, beats: number) {
-  const moving = section ? [section] : track.sections
+// Moves sections together and stops at their neighbours. Returns how far they really went.
+export function shiftMany(project: Project, moving: { track: Track, section: Section }[], beats: number) {
+  const chosen = new Set(moving.map(item => item.section))
   let amount = beats
-  for (const item of moving) {
-    amount = Math.max(amount, -item.start)
+  for (const { track, section } of moving) {
+    const end = sectionEnd(project, track, section)
+    amount = Math.max(amount, -section.start)
     for (const other of track.sections) {
-      if (moving.includes(other)) continue
-      if (other.start >= sectionEnd(project, track, item) - 1e-6) amount = Math.min(amount, Math.max(0, other.start - sectionEnd(project, track, item)))
-      else if (sectionEnd(project, track, other) <= item.start + 1e-6) amount = Math.max(amount, Math.min(0, sectionEnd(project, track, other) - item.start))
+      if (chosen.has(other) || other.part !== section.part) continue
+      const otherEnd = sectionEnd(project, track, other)
+      if (other.start >= end - 1e-6) amount = Math.min(amount, Math.max(0, other.start - end))
+      else if (otherEnd <= section.start + 1e-6) amount = Math.max(amount, Math.min(0, otherEnd - section.start))
     }
   }
-  for (const item of moving) item.start += amount
+  for (const section of chosen) section.start += amount
   return amount
 }
 
 // Closest free place on the track for a section of this length.
 export function freeStart(project: Project, track: Track, wanted: number, length: number, ignore?: Section) {
-  const busy = track.sections.filter(item => item !== ignore).map(item => [item.start, sectionEnd(project, track, item)]).sort((x, y) => x[0] - y[0])
+  const busy = track.sections.filter(item => item !== ignore && item.part === ignore?.part).map(item => [item.start, sectionEnd(project, track, item)]).sort((x, y) => x[0] - y[0])
   let from = 0, best = Infinity, place = 0
   for (const [start, end] of [...busy, [Infinity, Infinity]]) {
     if (start - from >= length - 1e-6) {
@@ -290,8 +387,8 @@ export function duplicateSection(project: Project, track: Track, section: Sectio
   const length = sectionBeats(project, track, section)
   const step = snap || 0
   let start = section.start + (step ? Math.ceil(length / step - 1e-6) * step : length)
-  const overlaps = (at: number) => track.sections.filter(item => at < sectionEnd(project, track, item) - 1e-6 && at + length > item.start + 1e-6)
-  for (let hit = overlaps(start); hit.length; hit = overlaps(start)) {
+  const taken = (at: number) => track.sections.filter(item => item.part === section.part && at < sectionEnd(project, track, item) - 1e-6 && at + length > item.start + 1e-6)
+  for (let hit = taken(start); hit.length; hit = taken(start)) {
     const after = Math.max(...hit.map(item => sectionEnd(project, track, item))) - section.start
     start = section.start + (step ? Math.ceil(after / step - 1e-6) * step : after)
   }
@@ -314,7 +411,7 @@ export type Run = { start: number, a: number, b: number }
 // Neighbouring sections that continue each other play as one piece, so a cut alone is never heard.
 export function runs(project: Project, track: Track, stem: StemKey): Run[] {
   const result: Run[] = [], rate = speed(project, track)
-  for (const section of track.sections.filter(item => item.on[stem]).sort((x, y) => x.start - y.start)) {
+  for (const section of stemPieces(project, track, stem)) {
     const start = toSeconds(project, section.start), last = result.at(-1)
     if (last && Math.abs(last.start + (last.b - last.a) / rate - start) < 1e-4 && Math.abs(last.b - section.a) < 1e-4) last.b = section.b
     else result.push({ start, a: section.a, b: section.b })

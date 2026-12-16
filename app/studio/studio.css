@@ -119,3 +119,7 @@ button:disabled{opacity:.35;cursor:default}
 @media (max-width:1320px){#mix .who{width:170px;min-width:0}#mix .step.move{display:grid;grid-template-columns:1fr 1fr}#mix .chips{flex-wrap:wrap}}
 #key{min-width:74px;white-space:nowrap}.keys button{white-space:nowrap}
 #pop .keys{width:342px}
+.range{position:absolute;top:2px;bottom:2px;z-index:6;background:#ffffff26;border:1px solid #fff;border-radius:4px;pointer-events:none}
+.clip.part{z-index:3;border-style:dashed;border-color:#ffffffb0;background:#ffffff10}.clip.part.sel{border-style:solid}
+.clip.mark{top:auto;bottom:5px;height:17px;background:color-mix(in srgb,var(--k) 45%,#101013);border-style:solid;border-color:var(--k);border-radius:4px}.clip.mark .cap{top:1px;font-size:10px}.clip.mark.sel{border-color:#fff}
+@media (max-width:1240px){#tools .lab{display:none}}
