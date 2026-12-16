@@ -21,7 +21,7 @@ export type Track = Channel & { id: string, songId: string, color: number, open:
   sync: boolean, tempo: number | null, auto: boolean, semitones: number }
 export type Project = { id: string, name: string, bpm: number | null, key: string | null, tracks: Track[] }
 export type LibraryStem = { id: string, name: string, kind?: string, missing?: boolean, changed?: boolean, excluded?: boolean }
-export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, excluded?: boolean, stems: LibraryStem[] }
+export type LibrarySong = { id: string, name: string, artist?: string, duration?: number, fingerprint?: string, analysis?: SongAnalysis, excluded?: boolean, stems: LibraryStem[], parts?: Part[] }
 
 const perStem = <T>(value: (stem: StemKey) => T) => Object.fromEntries(STEMS.map(stem => [stem, value(stem)])) as Record<StemKey, T>
 export const ALL = perStem(() => true)
@@ -54,6 +54,10 @@ export function stemOf(song: LibrarySong | undefined, key: StemKey) {
   return song?.stems.find(stem => !stem.missing && !stem.excluded && (stem.kind ?? stem.name.replace(/\.wav$/i, '')).toLowerCase() === key)
 }
 
+export const PART_KINDS = ['intro', 'verse', 'chorus', 'bridge', 'solo', 'break', 'inst', 'drop', 'outro'] as const
+export type PartKind = typeof PART_KINDS[number]
+export type Part = { start: number, end: number, kind: PartKind, found?: PartKind, fixed?: boolean }
+export const PART_LABEL: Record<PartKind, string> = { intro: 'Intro', verse: 'Verse', chorus: 'Chorus', bridge: 'Bridge', solo: 'Solo', break: 'Break', inst: 'Instrumental', drop: 'Drop', outro: 'Outro' }
 export type Grid = { bpm: number, downbeat: number, steady: boolean }
 const measured = new Map<string, Grid>()
 const wave = (beats: number[], bpm: number) => {
@@ -63,7 +67,7 @@ const wave = (beats: number[], bpm: number) => {
 }
 // The detector rounds beats to about 23 ms and loses count in quiet parts, so an average of its beats is slightly wrong.
 // This looks for the tempo at which all the beats fall on the same point of the bar grid.
-export function measureGrid(song: LibrarySong | undefined): Grid | null {
+function beatGrid(song: LibrarySong | undefined): Grid | null {
   const result = song?.analysis?.result, beats = result?.beats ?? []
   if (!result?.bpm) return null
   const key = [song!.id, beats.length, result.bpm, result.downbeat, beats[0], beats.at(-1)].join(':'), known = measured.get(key)
@@ -94,6 +98,30 @@ export function measureGrid(song: LibrarySong | undefined): Grid | null {
   measured.set(key, grid)
   return grid
 }
+// Verses and choruses start on the first beat of a bar. When most of them agree on another beat, the detector counted the bars from the wrong one.
+export function measureGrid(song: LibrarySong | undefined): Grid | null {
+  const grid = beatGrid(song), borders = (song?.parts ?? []).slice(1).map(part => part.start)
+  if (!grid || borders.length < 5) return grid
+  const beat = 60 / grid.bpm, votes = [0, 0, 0, 0]
+  for (const border of borders) {
+    const away = (border - downbeatAfter(song, grid, border - beat / 2)) / beat, near = Math.round(away)
+    if (Math.abs(away - near) < 0.3) votes[(near % BAR + BAR) % BAR]++
+  }
+  const top = votes.indexOf(Math.max(...votes))
+  return top && votes[top] >= borders.length * 0.6 ? { ...grid, downbeat: grid.downbeat + top * beat } : grid
+}
+// The parts with their borders on the bars of the song.
+export function songParts(song: LibrarySong | undefined): Part[] {
+  const parts = song?.parts ?? [], grid = measureGrid(song)
+  if (!grid || !parts.length) return parts
+  const beat = 60 / grid.bpm
+  const place = (time: number) => {
+    const bar = downbeatAfter(song, grid, time - beat * BAR / 2), count = Math.round((time - bar) / beat)
+    return Math.abs(time - bar) < beat * 1.2 ? bar : Math.abs(time - bar - count * beat) < beat * 0.3 ? bar + count * beat : time
+  }
+  const starts = parts.map((part, i) => i ? place(part.start) : part.start)
+  return parts.map((part, i) => ({ ...part, start: starts[i], end: starts[i + 1] ?? part.end })).filter(part => part.end - part.start > beat)
+}
 export function songGrid(song: LibrarySong | undefined): Grid | null {
   const found = measureGrid(song), typed = song?.analysis?.manualBpm
   if (typed === undefined) return found
@@ -102,7 +130,9 @@ export function songGrid(song: LibrarySong | undefined): Grid | null {
 // The first downbeat at or after this second of the song. In an uneven song it follows the beats around that place.
 export function firstDownbeat(song: LibrarySong | undefined, from: number) {
   const grid = songGrid(song)
-  if (!grid) return from
+  return grid ? downbeatAfter(song, grid, from) : from
+}
+function downbeatAfter(song: LibrarySong | undefined, grid: Grid, from: number) {
   const beat = 60 / grid.bpm, bar = beat * BAR
   let found = grid.downbeat + Math.ceil((from - grid.downbeat) / bar - 1e-6) * bar
   if (grid.steady) return found
@@ -130,6 +160,8 @@ export function measuredKeys(song: LibrarySong | undefined) {
 const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 export const KEYS = [...NOTES.map((note, i) => ({ key: i * 7 % 12 + 1 + 'd', name: note + ' maj' })), ...NOTES.map((note, i) => ({ key: (i + 3) * 7 % 12 + 1 + 'm', name: note + ' min' }))]
 export const keyName = (key: string) => KEYS.find(item => item.key === key)?.name ?? key
+// Below half, the measured key is wrong about as often as it is right.
+export const unsureKey = (song: LibrarySong | undefined) => !!song?.analysis?.result?.key && song.analysis.manualKey === undefined && song.analysis.result.keyVersion !== undefined && song.analysis.result.keyConfidence < 0.5
 export const songKey = (song: LibrarySong | undefined) => openKey(song)
 export const shiftKey = (key: string, semitones: number) => ((parseInt(key) - 1 + 7 * semitones) % 12 + 12) % 12 + 1 + key.slice(-1)
 // The same rule as for DJ mixing: the same number, or a neighbour with the same letter.

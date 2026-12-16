@@ -1,6 +1,6 @@
 import type { SongAnalysis } from '../analysis'
 import type { Want } from './engine'
-import type { LibrarySong, Project } from './model'
+import type { LibrarySong, Part, PartKind, Project } from './model'
 
 const headers = { 'X-Stem-Request': '1' }
 const json = { ...headers, 'Content-Type': 'application/json' }
@@ -15,7 +15,11 @@ export type Peaks = { peak: Uint8Array, level: Uint8Array }
 
 const lengths = new Map<string, number>()
 export async function loadLibrary(): Promise<LibrarySong[]> {
-  const { songs } = await (await request('/api/library', {}, 'Could not open the library.')).json() as { songs: LibrarySong[] }
+  const [{ songs }, parts] = await Promise.all([
+    request('/api/library', {}, 'Could not open the library.').then(response => response.json() as Promise<{ songs: LibrarySong[] }>),
+    request('/api/studio/parts').then(response => response.json() as Promise<Record<string, Part[]>>).catch(() => ({} as Record<string, Part[]>)),
+  ])
+  for (const song of songs) if (parts[song.id]?.length) song.parts = parts[song.id]
   const usable = songs.filter(song => !song.excluded && song.stems.some(stem => !stem.missing && !stem.excluded))
   // Folders that were copied in by hand have no stored length.
   await Promise.all(usable.filter(song => !song.duration).map(async song => {
@@ -46,6 +50,15 @@ export async function analyzeSong(song: LibrarySong) {
     throw error
   }
 }
+// Measures only the key again. The tempo and everything corrected by hand stay.
+export async function updateKey(song: LibrarySong) {
+  const { status, fingerprint, result } = song.analysis!
+  const key = await (await request('/api/studio/key/' + song.id, { method: 'POST' }, 'Could not find the key of this song.')).json()
+  await request('/api/library/songs/' + song.id + '/analysis', { method: 'PUT', headers: { ...json, 'X-Preserve-Corrections': '1' }, body: JSON.stringify({ status, fingerprint, result: { ...result!, ...key } }) }, 'Could not save the key.')
+}
+export const findParts = async (id: string) => (await request('/api/studio/parts/' + id, { method: 'POST' }, 'Could not find the parts of this song.')).json() as Promise<Part[]>
+export const renamePart = (id: string, start: number, kind: PartKind | null) => request('/api/studio/parts/' + id,
+  { method: 'PATCH', headers: json, body: JSON.stringify({ start, kind }) }, 'Could not save the name.')
 export const correctBpm = (id: string, manualBpm: number | null) => request('/api/library/songs/' + id + '/corrections',
   { method: 'PATCH', headers: json, body: JSON.stringify({ manualBpm }) }, 'Could not save the tempo.')
 export const correctKey = (id: string, manualKey: string | null) => request('/api/library/songs/' + id + '/corrections',

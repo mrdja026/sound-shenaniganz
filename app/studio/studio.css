@@ -41,6 +41,7 @@ button:disabled{opacity:.35;cursor:default}
 .nm{min-width:0;flex:1}.nm b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nm span{color:var(--soft);font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill{border:1px solid #3a3a41;border-radius:5px;padding:1px 6px;font-size:12px;font-weight:600;color:var(--soft)}
 .pill.ok{border-color:#1f6b2d;color:#69e67c;background:#10260f55}
+button.pill{background:none;height:auto;min-height:0;line-height:inherit;font-family:inherit;cursor:pointer}button.pill:hover{border-color:#77777f}button.pill.ok{background:#10260f55}.pill.unsure{border-color:#6b5a1a;color:var(--yellow)}
 .song .m{display:flex;align-items:center;gap:7px;margin-top:8px;color:var(--soft);font-size:12px}
 .song .m .fit{margin-left:auto;color:var(--dim)}
 .song .acts{display:flex;gap:5px;margin-top:8px}.song .acts button{height:26px;font-size:12px;padding:0 9px}.song .acts .plus{flex:1}
@@ -123,3 +124,8 @@ button:disabled{opacity:.35;cursor:default}
 .clip.part{z-index:3;border-style:dashed;border-color:#ffffffb0;background:#ffffff10}.clip.part.sel{border-style:solid}
 .clip.mark{top:auto;bottom:5px;height:17px;background:color-mix(in srgb,var(--k) 45%,#101013);border-style:solid;border-color:var(--k);border-radius:4px}.clip.mark .cap{top:1px;font-size:10px}.clip.mark.sel{border-color:#fff}
 @media (max-width:1240px){#tools .lab{display:none}}
+.k-intro,.k-outro{--p:#a3a3af}.k-verse{--p:#7ea6d8}.k-chorus{--p:#e59a5c}.k-bridge{--p:#b18fd6}.k-solo{--p:#d6c15c}.k-break{--p:#6db5ad}.k-inst{--p:#8fae7c}.k-drop{--p:#e2706c}
+.names{position:absolute;inset:0 0 auto 0;height:15px;z-index:2}.names button{position:absolute;top:0;height:15px;padding:0 4px;border:0;border-right:1px solid #0b0b0c;border-radius:0;background:var(--p);opacity:.86;color:#101013;font-size:10px;font-weight:600;line-height:15px;text-align:left;overflow:hidden;white-space:nowrap;cursor:pointer;min-width:0}
+.names button:hover{opacity:1}.names button span{pointer-events:none}.clip.named .cap{top:18px}
+.mini{display:flex;gap:1px;height:4px;margin-top:8px;border-radius:2px;overflow:hidden}.mini i{background:var(--p);opacity:.8}.mini.wait{height:auto;font-size:11px;color:var(--dim)}
+.kinds{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}.kinds button{display:flex;align-items:center;gap:7px;padding:7px 9px;font-size:12px}.kinds button.on{border-color:#fff}.kinds i{width:9px;height:9px;border-radius:2px;background:var(--p);flex:none}

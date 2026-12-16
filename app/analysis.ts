@@ -16,7 +16,10 @@ export type DetectedAnalysis = {
   beats: number[]
   beatConfidence: number
   tempoFallback: boolean
+  keyVersion?: number
 }
+// Goes up when the key is measured in a better way, so older results are measured again once.
+export const KEY_VERSION = 2
 export type SongAnalysis = {
   status: 'analyzing' | 'ready' | 'failed'
   fingerprint: string

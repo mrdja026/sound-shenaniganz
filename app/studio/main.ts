@@ -1,10 +1,11 @@
 import './studio.css'
+import { KEY_VERSION } from '../analysis'
 import { checkDuplicates, saveJob, SaveError, separate, SONG_EXTENSIONS, type PendingSave } from '../separate'
-import { analyzeSong, correctBpm, correctKey, loadLibrary, loadPeaks, loadProjects, loadTake, renameSong, saveProjects, trashSong, type Peaks, type Store } from './api'
+import { analyzeSong, correctBpm, correctKey, findParts, loadLibrary, loadPeaks, loadProjects, loadTake, renamePart, renameSong, updateKey, saveProjects, trashSong, type Peaks, type Store } from './api'
 import { Engine } from './engine'
 import { addSong, ALL, audible, BAR, clear, copyTargets, duplicateSection, findSection, fitSemitones, followKey, freeStart, INSTRUMENTAL, keyLabel, keyName, KEYS, keysFit, magnet, measuredKeys, measureGrid, MIN_BEATS, mixBpm, newId, newProject,
-  pasteClips, projectEnd, refreshTracks, removeTargets, sectionBeats, sectionEnd, semitones, setMixTempo, setSync, shiftKey, shiftMany, songGrid, songKey, songSection, speed, splitAt, stemPieces, STEM_LABEL, stemOf, STEMS, tempoRatio,
-  toBeats, toSeconds, VOCALS, type Channel, type Clipboard, type LibrarySong, type Project, type Section, type StemKey, type Stems, type Target, type Track } from './model'
+  PART_KINDS, PART_LABEL, pasteClips, projectEnd, refreshTracks, removeTargets, sectionBeats, sectionEnd, semitones, setMixTempo, setSync, shiftKey, shiftMany, songGrid, songKey, songParts, songSection, speed, splitAt, stemPieces, STEM_LABEL, stemOf, STEMS, tempoRatio,
+  toBeats, unsureKey, toSeconds, VOCALS, type Channel, type Clipboard, type LibrarySong, type Part, type Project, type Section, type StemKey, type Stems, type Target, type Track } from './model'
 
 const COLORS = ['#3d9cff', '#ff9a2e', '#b18cff', '#3ecfb2', '#ff6fa3', '#d9c04a']
 const PEAK_RATE = 100
@@ -181,8 +182,47 @@ async function refresh() {
     const analysis = item.analysis
     if (item.fingerprint && analysis?.fingerprint !== item.fingerprint && !analyzing.has(item.id)) void analyze(item)
   }
+  for (const item of library) renewKey(item)
+  for (const item of library) lookForParts(item)
 }
+// Songs added before the key was measured in the present way are measured again, once.
+const renewed = new Set<string>()
+function renewKey(item: LibrarySong) {
+  const analysis = item.analysis
+  if (renewed.has(item.id) || analyzing.has(item.id) || analysis?.status !== 'ready' || analysis.fingerprint !== item.fingerprint || !analysis.result || analysis.result.keyVersion === KEY_VERSION) return
+  renewed.add(item.id)
+  analysisQueue = analysisQueue.then(async () => {
+    const now = song(item.id), before = songKey(now)
+    if (!now?.analysis?.result) return
+    await updateKey(now)
+    library = await loadLibrary()
+    const after = songKey(song(item.id))
+    if (after !== before) {
+      // A mix that took its key from this song keeps following it. Songs with AUTO on move to the corrected key.
+      for (const entry of store.projects) followKey(entry, song, item.id, before)
+      queueSave()
+      engine.update(project)
+      if (after) toast(`${item.name} is in ${keyName(after)}${before ? ', not ' + keyName(before) : ''}. Keys are now measured better.`)
+    }
+    draw()
+  }).catch(error => toast(item.name + ': ' + message(error)))
+}
+// Intro, verse, chorus… Found once per song, one song at a time, after its tempo and key.
 let analysisQueue: Promise<unknown> = Promise.resolve()
+const asked = new Set<string>(), listening = new Set<string>()
+function lookForParts(item: LibrarySong) {
+  if (item.parts || !item.fingerprint || asked.has(item.id)) return
+  asked.add(item.id)
+  listening.add(item.id)
+  drawList()
+  analysisQueue = analysisQueue.then(async () => {
+    if (!song(item.id)) return
+    try {
+      const parts = await findParts(item.id), now = song(item.id)
+      if (now && parts.length) now.parts = parts
+    } catch (error) { toast(item.name + ': ' + message(error)) }
+  }).catch(() => {}).then(() => { listening.delete(item.id); draw() })
+}
 function analyze(item: LibrarySong) {
   analyzing.set(item.id, 'Finding tempo and key')
   drawList()
@@ -283,11 +323,12 @@ function drawList() {
     if (query && !(item.name + ' ' + (item.artist ?? '')).toLowerCase().includes(query)) continue
     const grid = songGrid(item), key = songKey(item), used = project.tracks.find(track => track.songId === item.id), busy = analyzing.get(item.id)
     const card = make(`<div class="song" draggable="true" style="--k:${used ? colorOf(used) : '#85858f'}"><div class="r"><div class="cov">${esc(initials(item.name))}</div><div class="nm"><b title="${esc(item.name)}">${esc(item.name)}</b><span>${esc(item.artist || 'Unknown artist')}</span></div><button class="chev" aria-label="More options for ${esc(item.name)}" title="Fix BPM or key, rename, delete">•••</button></div>
-      <div class="m num">${busy ? busy : grid ? `<b style="color:var(--${doubtful(item) ? 'yellow' : 'text'})">${grid.bpm.toFixed(1)}</b> BPM` : '<span class="warn">Tempo unknown</span>'}${key && !busy ? ` <span class="pill ${project.tracks.length && project.key && keysFit(key, project.key) ? 'ok' : ''}">${keyName(key)}</span>` : ''}<span class="fit" ${change ? `title="${change.title}"${change.big ? ' style="color:var(--yellow)"' : ''}` : ''}>${change ? change.text : item.duration ? Math.floor(item.duration / 60) + ':' + String(Math.floor(item.duration % 60)).padStart(2, '0') : ''}</span></div>
-      <div class="acts"><button class="plus">${used ? 'Add again' : 'Add to mix'}</button></div></div>`)
+      <div class="m num">${busy ? busy : grid ? `<b style="color:var(--${doubtful(item) ? 'yellow' : 'text'})">${grid.bpm.toFixed(1)}</b> BPM` : '<span class="warn">Tempo unknown</span>'}${key && !busy ? ` <button class="pill ${unsureKey(item) ? 'unsure' : project.tracks.length && project.key && keysFit(key, project.key) ? 'ok' : ''}" title="${unsureKey(item) ? `Maybe ${measuredKeys(item).slice(0, 3).map(keyName).join(', or ')}. The program is not sure, so check it by ear. ` : ''}Click to fix the key.">${keyName(key)}</button>` : ''}<span class="fit" ${change ? `title="${change.title}"${change.big ? ' style="color:var(--yellow)"' : ''}` : ''}>${change ? change.text : item.duration ? Math.floor(item.duration / 60) + ':' + String(Math.floor(item.duration % 60)).padStart(2, '0') : ''}</span></div>
+      ${listening.has(item.id) && !busy ? '<div class="mini wait">Finding the parts of the song…</div>' : item.parts ? `<div class="mini" title="${esc(songParts(item).map(part => PART_LABEL[part.kind]).join(', '))}">${songParts(item).map(part => `<i class="k-${part.kind}" style="flex:${(part.end - part.start).toFixed(1)}"></i>`).join('')}</div>` : ''}<div class="acts"><button class="plus">${used ? 'Add again' : 'Add to mix'}</button></div></div>`)
     card.ondragstart = event => { dragged = item.id; card.classList.add('drag'); event.dataTransfer!.setData('text/plain', item.id); event.dataTransfer!.effectAllowed = 'copy' }
     card.ondragend = () => { dragged = null; card.classList.remove('drag'); $('#ghost').style.display = 'none' }
     within(card, '.plus').onclick = () => place(item, project.tracks.length ? Math.round(view.beat / BAR) * BAR : 0)
+    card.querySelector<HTMLElement>('.pill')?.addEventListener('click', event => pickSongKey(event.currentTarget as HTMLElement, item))
     within(card, '.chev').onclick = event => songMenu(event.currentTarget as HTMLElement, item)
     list.append(card)
   }
@@ -425,7 +466,9 @@ function bindLane(lane: HTMLElement, track: Track, stem: StemKey | null) {
     const title = section.part ? `Only ${STEM_LABEL[section.part]}. It plays instead of the original, which comes back when you move or delete this.`
       : stem ? 'Double-click: turn this stem on or off in this section only' : 'Drag to move, drag the edges to trim. Option + drag makes a copy.'
     const text = section.part ? (mark ? STEM_LABEL[section.part] : 'Pasted') : stem ? (on ? '' : 'off') : caption(track, section)
-    const box = make(`<div class="clip ${section.part ? 'part' : ''} ${mark ? 'mark' : ''} ${isPicked(row, section) ? 'sel' : ''} ${on ? '' : 'off'}" data-id="${section.id}" title="${esc(title)}"><span class="cap">${text}</span><div class="e l"></div><div class="e r"></div></div>`)
+    const named = stem || section.part ? [] : songParts(song(track.songId)).filter(part => part.end > section.a + 0.05 && part.start < section.b - 0.05)
+    const box = make(`<div class="clip ${named.length ? 'named' : ''} ${section.part ? 'part' : ''} ${mark ? 'mark' : ''} ${isPicked(row, section) ? 'sel' : ''} ${on ? '' : 'off'}" data-id="${section.id}" title="${esc(title)}"><span class="cap">${text}</span>${named.length ? '<div class="names"></div>' : ''}<div class="e l"></div><div class="e r"></div></div>`)
+    for (const part of named) within(box, '.names').append(partName(track, section, part))
     // Parts of different stems lie above each other in the row of the song.
     if (mark) box.style.cssText = `bottom:${5 + marked.indexOf(section.part!) * tall}px;height:${tall - 1}px`
     box.onmousedown = event => {
@@ -447,6 +490,44 @@ function bindLane(lane: HTMLElement, track: Track, stem: StemKey | null) {
     seek(event)
     draw()
   }
+}
+function partName(track: Track, section: Section, part: Part) {
+  const a = Math.max(part.start, section.a), b = Math.min(part.end, section.b), all = section.b - section.a, label = PART_LABEL[part.kind]
+  const name = make(`<button class="k-${part.kind}" style="left:${(a - section.a) / all * 100}%;width:${(b - a) / all * 100}%" title="${label}. Click to select it, right-click to change the name."><span>${label}</span></button>`)
+  const reach = () => {
+    const at = (time: number) => section.start + toBeats(project, (time - section.a) / speed(project, track)), beat = (value: number) => view.snap && Math.abs(value - Math.round(value)) < 0.25 ? Math.round(value) : value
+    return { from: beat(at(a)), to: beat(at(b)) }
+  }
+  // A drag still moves the whole section, so the part is selected only by a click that did not move.
+  name.onmousedown = event => {
+    if (event.button) return event.stopPropagation()
+    if (!event.shiftKey) return
+    event.preventDefault()
+    event.stopPropagation()
+    const { from, to } = reach(), old = view.range?.rows.length === 1 && view.range.rows[0] === track.id ? view.range : { from, to }
+    selectPart(track, Math.min(old.from, from), Math.max(old.to, to))
+  }
+  let pressed = 0
+  name.addEventListener('mousedown', event => { pressed = event.clientX })
+  name.onclick = event => { if (!event.shiftKey && Math.abs(event.clientX - pressed) < 3) { const { from, to } = reach(); selectPart(track, from, to) } }
+  name.oncontextmenu = event => { event.preventDefault(); partMenu(name, track.songId, part) }
+  return name
+}
+function selectPart(track: Track, from: number, to: number) {
+  select(track.id)
+  view.range = { rows: [track.id], from, to }
+  draw()
+}
+function partMenu(at: HTMLElement, songId: string, part: Part) {
+  // The borders on the screen are moved to the nearest bar; the server knows the measured ones.
+  const real = song(songId)?.parts?.find(item => Math.abs(item.start - part.start) < 2 && item.kind === part.kind) ?? part, found = real.found ?? real.kind
+  const box = pop(at, `<h4>What is this part?</h4><div class="kinds">${PART_KINDS.map(kind => `<button data-kind="${kind}" class="${kind === part.kind ? 'on' : ''}"><i class="k-${kind}"></i>${PART_LABEL[kind]}</button>`).join('')}</div>${real.fixed ? `<hr><button class="it" data-kind="">Use the found name<span class="k">${PART_LABEL[found]}</span></button>` : ''}`)
+  box.querySelectorAll<HTMLElement>('[data-kind]').forEach(button => {
+    button.onclick = async () => {
+      closePop()
+      try { await renamePart(songId, real.start, (button.dataset.kind || null) as Part['kind'] | null); library = await loadLibrary(); draw() } catch (error) { toast(message(error)) }
+    }
+  })
 }
 const beatAt = (event: MouseEvent) => Math.max(0, (event.clientX - $('#rule').getBoundingClientRect().left + view.x) / view.zoom)
 const rowOf = ({ track, stem }: Lane) => stem ? track.id + '/' + stem : track.id
@@ -697,7 +778,7 @@ function drawMix() {
   move.querySelectorAll<HTMLElement>('button').forEach(button => { button.onclick = () => nudge(Number(button.dataset.d), button.dataset.u as 'ms' | 'beat') })
   panel.append(name, volume, move)
   const own = songKey(item), steps = semitones(project, track, item)
-  const note = !own ? 'Key unknown' : steps ? `${keyName(own)} → ${keyName(shiftKey(own, steps))}, drums unchanged` : `Original key ${keyName(own)}`
+  const note = !own ? 'Key unknown' : steps ? `${keyName(own)} → ${keyName(shiftKey(own, steps))}, drums unchanged` : `Original key ${keyName(own)}${unsureKey(item) ? ', not sure' : ''}`
   const tone = make(`<div class="grp"><h3>Song key</h3><div class="step"><button aria-label="Lower key">−</button><b class="num">${signed(steps)}</b><button aria-label="Higher key">+</button><button class="sync ${track.auto ? 'on' : ''}" aria-pressed="${track.auto}" title="Picks the smallest shift that fits the key of the mix">AUTO</button></div><span class="note">${note}</span></div>`)
   const pitch = (value: number) => change(() => { track.semitones = Math.max(-12, Math.min(12, value)); track.auto = false })
   const [lower, higher, auto] = tone.querySelectorAll<HTMLButtonElement>('button')
@@ -709,7 +790,7 @@ function drawMix() {
   const say = (head: string, text: string) => void panel.append(make(`<div class="grp"><h3>${esc(head)}</h3><span style="color:var(--soft);max-width:56ch">${esc(text)}</span></div>`))
   if (view.range) return say(`Selected: ${bars(view.range.from, view.range.to)}, ${chosen.map(target => target.stem ? STEM_LABEL[target.stem] : song(target.track.songId)?.name ?? '').join(', ')}`, 'Copy it with Cmd+C, cut with Cmd+X or remove with Delete. Paste puts it at the red line.')
   if (chosen.length > 1) return say(`${chosen.length} sections selected`, 'They are copied, moved and deleted together.')
-  if (!section) return say('Click a section on the track', 'Then choose here what plays in that section only. Shift + drag selects a range to copy.')
+  if (!section) return say('Click a section on the track', 'Then choose here what plays in that section only. Click a part name to select that part, or Shift + drag to select any range.')
   if (section.part) return say(`${STEM_LABEL[section.part]} only, ${bars(section.start, sectionEnd(project, track, section))}`, `It plays instead of the original ${STEM_LABEL[section.part].toLowerCase()} here. Delete it and the original comes back.`)
   const group = make(`<div class="grp"><h3>Selected section: bars ${bar(section.start + 0.01)} to ${bar(sectionEnd(project, track, section) - 0.01)}. What plays?</h3><div class="chips"></div></div>`)
   for (const key of STEMS) {
@@ -939,7 +1020,7 @@ function pickKey(at: HTMLElement, title: string, current: string | null, text: s
 }
 function pickSongKey(at: HTMLElement, item: LibrarySong) {
   const current = songKey(item), heard = measuredKeys(item), typed = item.analysis?.manualKey !== undefined
-  pickKey(at, 'Real key of ' + item.name, current, `Choose the key the song is really in. This does not change its sound.${heard.length > 1 ? ' The program heard ' + keyName(heard[0]) + ', then ' + heard.slice(1).map(keyName).join(', ') + '.' : ''}`,
+  pickKey(at, 'Real key of ' + item.name, current, `Choose the key the song is really in. This does not change its sound.${heard.length > 1 ? (unsureKey(item) ? ' The program is not sure. It heard ' : ' The program heard ') + keyName(heard[0]) + ', then ' + heard.slice(1).map(keyName).join(', ') + '.' : ''}`,
     typed && heard.length ? `<button class="it" data-key="">Use the measured key<span class="k">${keyName(heard[0])}</span></button>` : '', async key => {
       try {
         await correctKey(item.id, key && keyLabel(key))

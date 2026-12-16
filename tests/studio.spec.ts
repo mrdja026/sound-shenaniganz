@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { nameParts } from '../server/parts'
 
 const root = () => process.env.SHENANIGANZ_LIBRARY_TEST_ROOT!
 const made: string[] = []
@@ -26,12 +27,14 @@ async function makeSong(name: string, seconds = 32, silentPiano = true) {
 }
 const tempos: Record<string, { bpm: number, downbeat: number }> = {}
 async function open(page: Page) {
+  // Finding the parts of a song takes a while, so only the tests about parts do it.
+  await page.route('**/api/studio/parts/*', route => route.fulfill({ json: [] }))
   await page.route('**/api/studio/analyze/*', async route => {
     const id = route.request().url().split('/').pop()!
     const { songs } = await (await page.request.get('/api/library', { headers: { 'X-Stem-Request': '1' } })).json()
     const { bpm, downbeat } = tempos[songs.find((song: { id: string }) => song.id === id).name] ?? { bpm: 120, downbeat: 0.5 }
     await route.fulfill({ json: { bpm, bpmConfidence: 0.9, bpmAlternatives: [], key: { tonic: 'D', mode: 'minor', label: 'D minor', camelot: '7A', confidence: 0.8 }, keyConfidence: 0.8,
-      keyAlternatives: [], firstBeat: downbeat, downbeat, beats: [], beatConfidence: 0.9, tempoFallback: false } })
+      keyAlternatives: [], firstBeat: downbeat, downbeat, beats: [], beatConfidence: 0.9, tempoFallback: false, keyVersion: 2 } })
   })
   await page.goto('/studio.html')
 }
@@ -653,6 +656,156 @@ test('copies several sections across tracks with the same distance, and Option +
   expect(copies[1].start).toBeCloseTo(65, 6)
   expect(copies[2].start).toBeCloseTo(73, 6)
   expect(copies[2].a).toBeCloseTo(copies[1].a, 6)
+})
+
+const chance = (kind: string, value: number, other = 'chorus') => ({ start: 0, end: 0, intro: 0, outro: 0, break: 0, bridge: 0, inst: 0, solo: 0, verse: 0, chorus: 0, [other]: 1 - value, [kind]: value })
+test('names of song parts are corrected by the singing, and a drop is found', () => {
+  const part = (start: number, sung: number, lift: number, kind: ReturnType<typeof chance>, like: number[]) => ({ start, end: start + 20, sung, lift, chance: kind, like })
+  const names = (parts: Parameters<typeof nameParts>[0]) => nameParts(parts).map(item => item.kind)
+  // The second verse was called a chorus, but its singing repeats the first verse. An unsung chorus is an instrumental.
+  expect(names([part(0, 0, 0, chance('intro', 0.9), []), part(20, 0.9, 0, chance('verse', 0.7), [0]), part(40, 0.9, 0, chance('chorus', 0.8, 'verse'), [0, 0.1]),
+    part(60, 0.8, 0, chance('chorus', 0.6, 'verse'), [0, 0.5, 0.1]), part(80, 0, 0, chance('chorus', 0.6, 'inst'), [0, 0, 0, 0])])).toEqual(['intro', 'verse', 'chorus', 'verse', 'inst'])
+  // Two steps up in a row: the last one is the drop. A loud verse after a quiet one is still a verse.
+  expect(names([part(0, 0.9, 0, chance('verse', 0.9), []), part(20, 0.9, 30, chance('verse', 0.9), [0.2]), part(40, 0, 20, chance('inst', 0.8), [0, 0]), part(60, 0.1, 15, chance('inst', 0.7), [0, 0, 0])])).toEqual(['verse', 'verse', 'inst', 'drop'])
+  // Silence and slivers are not parts.
+  expect(nameParts([{ ...part(0, 0, 0, chance('start', 1), []), end: 1 }, part(1, 0.9, 0, chance('verse', 1), [0]), { ...part(21, 0, 0, chance('verse', 1), [0, 0]), end: 21.4 }, part(21.4, 0, 0, chance('end', 1), [0, 0, 0])])).toEqual([{ start: 1, end: 21.4, kind: 'verse' }])
+})
+
+test('the helper finds parts on the server, and a name chosen by hand is kept', async ({ page, request }) => {
+  await makeSong('Studio helper', 40)
+  await ready(page, 'Studio helper')
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, { songs } = await (await request.get('/api/library', { headers })).json()
+  const url = '/api/studio/parts/' + songs.find((item: { name: string }) => item.name === 'Studio helper').id
+  const parts = await (await request.post(url, { headers })).json()
+  expect(parts.length).toBeGreaterThan(0)
+  expect(parts.at(-1).end).toBeLessThanOrEqual(40.02)
+  const kind = parts[0].kind === 'bridge' ? 'solo' : 'bridge'
+  expect((await request.patch(url, { headers, data: { start: parts[0].start, kind: 'song' } })).status()).toBe(400)
+  expect((await request.patch(url, { headers, data: { start: -5, kind } })).status()).toBe(404)
+  expect((await request.patch(url, { headers, data: { start: parts[0].start, kind } })).ok()).toBe(true)
+  // Asking again returns the saved parts at once.
+  expect((await (await request.post(url, { headers })).json())[0]).toMatchObject({ kind, found: parts[0].kind, fixed: true })
+  expect(Object.values(await (await request.get('/api/studio/parts', { headers })).json() as Record<string, unknown[]>).flat()[0]).toMatchObject({ kind })
+  await request.patch(url, { headers, data: { start: parts[0].start, kind: null } })
+  expect((await (await request.post(url, { headers })).json())[0]).toEqual(parts[0])
+})
+
+test('the helper hears major and minor, and silence has no key', async ({ page, request }) => {
+  const root = process.env.SHENANIGANZ_LIBRARY_TEST_ROOT!, rate = 44100, headers = { 'X-Stem-Request': '1' }
+  // Four chords with overtones, two seconds each, twice.
+  const songs: [string, number[][]][] = [['Studio A minor', [[45, 57, 60, 64], [50, 57, 62, 65], [52, 56, 59, 64], [45, 57, 60, 64]]], ['Studio E major', [[40, 56, 59, 64], [45, 57, 61, 64], [47, 54, 59, 63], [40, 56, 59, 64]]], ['Studio silence', [[], [], [], []]]]
+  for (const [name, chords] of songs) {
+    const data = new Float32Array(rate * 16)
+    for (let i = 0; i < data.length; i++) { const t = i / rate, at = t % 2; for (const note of chords[Math.floor(t / 2) % 4]) for (let h = 1; h < 6; h++) data[i] += 0.08 / h * Math.exp(-at) * Math.sin(2 * Math.PI * 440 * 2 ** ((note - 69) / 12) * h * t) }
+    await mkdir(join(root, name), { recursive: true })
+    const wav = Buffer.alloc(44 + data.length * 2)
+    wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(data.length * 2, 40)
+    data.forEach((value, i) => wav.writeInt16LE(Math.round(value * 20000), 44 + i * 2))
+    await writeFile(join(root, name, 'other.wav'), wav)
+  }
+  await ready(page, ...songs.map(([name]) => name))
+  const library = (await (await request.get('/api/library', { headers })).json()).songs, keys: Record<string, unknown> = {}
+  for (const [name] of songs) keys[name] = (await (await request.post('/api/studio/key/' + library.find((item: { name: string }) => item.name === name).id, { headers })).json()).key?.label ?? null
+  expect(keys).toEqual({ 'Studio A minor': 'A minor', 'Studio E major': 'E major', 'Studio silence': null })
+})
+
+test('keys measured the old way are measured again once, and keys chosen by hand stay', async ({ page, request }) => {
+  await makeSong('Studio old key')
+  await makeSong('Studio own key')
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/json' }, key = (tonic: string, mode: string, camelot: string, confidence: number) => ({ tonic, mode, label: tonic + ' ' + mode, camelot, confidence })
+  let asked = 0
+  await page.route('**/api/studio/key/*', route => { asked++; return route.fulfill({ json: { key: key('F#', 'minor', '11A', 0.42), keyConfidence: 0.42, keyAlternatives: [key('A', 'major', '11B', 0.3)], keyVersion: 2 } }) })
+  await ready(page, 'Studio old key', 'Studio own key')
+  expect(asked).toBe(0)
+  await card(page, 'Studio old key').getByRole('button', { name: 'Add to mix' }).click()
+  await settled(page)
+  // The results as the earlier version stored them.
+  const all = (await (await request.get('/api/library', { headers })).json()).songs
+  for (const name of ['Studio old key', 'Studio own key']) {
+    const { id, analysis } = all.find((item: { name: string }) => item.name === name)
+    delete analysis.result.keyVersion
+    expect((await request.put(`/api/library/songs/${id}/analysis`, { headers, data: { ...analysis, ...(name.includes('own') ? { manualKey: key('E', 'minor', '9A', 1) } : {}) } })).ok()).toBe(true)
+  }
+  await page.reload()
+  const old = card(page, 'Studio old key').locator('.pill'), own = card(page, 'Studio own key').locator('.pill')
+  await expect(old).toHaveText('F# min')
+  await expect(old).toHaveClass(/unsure/)
+  await expect(old).toHaveAttribute('title', /Maybe F# min, or A maj/)
+  await expect(own).toHaveText('E min')
+  await expect(own).not.toHaveClass(/unsure/)
+  // The mix took its key from this song, so it follows, and the song is not shifted.
+  await expect(page.locator('#key')).toContainText('F# min')
+  await expect.poll(() => asked).toBe(2)
+  await settled(page)
+  await page.reload()
+  await expect(old).toHaveText('F# min')
+  await page.waitForTimeout(500)
+  expect(asked).toBe(2)
+  // A click on the key opens the list, and a key chosen by hand is no longer marked.
+  await old.click()
+  await expect(page.locator('#pop')).toContainText('The program is not sure. It heard F# min, then A maj.')
+  await page.locator('#pop').getByRole('button', { name: 'A maj', exact: true }).click()
+  await expect(old).toHaveText('A maj')
+  await expect(old).not.toHaveClass(/unsure/)
+})
+
+test('song parts are shown on the bars, selected with a click, copied and renamed', async ({ page }) => {
+  await makeSong('Studio named')
+  const parts: Record<string, unknown>[] = [['intro', 0, 4.6], ['verse', 4.6, 12.4], ['chorus', 12.4, 20.6], ['solo', 20.6, 28.4], ['outro', 28.4, 32]].map(([kind, start, end]) => ({ kind, start, end }))
+  await open(page)
+  let id = ''
+  await page.route('**/api/studio/parts', async route => route.fulfill({ json: id ? { [id]: parts } : {} }))
+  await page.route('**/api/studio/parts/*', async route => {
+    id = route.request().url().split('/').pop()!
+    if (route.request().method() === 'PATCH') { const { start, kind } = route.request().postDataJSON(), part = parts.find(item => item.start === start)!; Object.assign(part, { found: part.kind, kind, fixed: true }) }
+    await route.fulfill({ json: parts })
+  })
+  await expect(card(page, 'Studio named')).toContainText(/BPM/)
+  await expect(card(page, 'Studio named').locator('.mini i')).toHaveCount(5)
+  await card(page, 'Studio named').getByRole('button', { name: 'Add to mix' }).click()
+  const names = page.locator('.songrow .names button')
+  await expect(names).toHaveText(['Intro', 'Verse', 'Chorus', 'Solo', 'Outro'])
+  await settled(page)
+  // The chorus was found at 12.4 s; its bar starts at 12.5 s, which is bar 8 of the mix.
+  await names.nth(2).click()
+  await expect(page.locator('.range')).toHaveCount(1)
+  await expect(page.locator('#mix')).toContainText('Selected: bars 8 to 11, Studio named')
+  await page.keyboard.press('Meta+c')
+  await seekBar(page, 18)
+  await page.keyboard.press('Meta+v')
+  await settled(page)
+  const added = (await sections()).at(-1)
+  expect(added.start).toBeCloseTo(68, 6)
+  expect(added.a).toBeCloseTo(12.5, 6)
+  expect(added.b).toBeCloseTo(20.5, 6)
+  // The copy carries its name, and Shift + click selects several parts in a row.
+  await expect(names).toHaveText(['Intro', 'Verse', 'Chorus', 'Solo', 'Outro', 'Chorus'])
+  await names.nth(1).click()
+  await names.nth(3).click({ modifiers: ['Shift'] })
+  await expect(page.locator('#mix')).toContainText('Selected: bars 4 to 15')
+  // A drag on a name moves the section as before.
+  const box = (await names.nth(5).boundingBox())!, beat = box.width / 16
+  await drag(page, [box.x + 8, box.y + 7], [box.x + 8 + beat * 4, box.y + 7])
+  await settled(page)
+  expect((await sections()).at(-1).start).toBeCloseTo(72, 6)
+  // Renamed once, changed everywhere.
+  await names.nth(2).click({ button: 'right' })
+  await page.locator('#pop').getByRole('button', { name: 'Bridge' }).click()
+  await expect(names).toHaveText(['Intro', 'Verse', 'Bridge', 'Solo', 'Outro', 'Bridge'])
+})
+
+test('song parts correct the start of the bar when they agree', async ({ page }) => {
+  await open(page)
+  const result = await page.evaluate(async () => {
+    const path = '/studio/model.ts', { measureGrid, songParts } = await import(/* @vite-ignore */ path)
+    const beats = Array.from({ length: 300 }, (_, i) => 0.2 + i * 0.5)
+    const make = (id: string, offset: number, count = 7) => ({ id, stems: [], analysis: { result: { bpm: 120, downbeat: 0.2, firstBeat: 0.2, beats } }, parts: Array.from({ length: count }, (_, i) => ({ start: i ? offset + i * 16 + 0.04 : 0, end: offset + (i + 1) * 16, kind: 'verse' })) })
+    return { half: measureGrid(make('a', 1.2)).downbeat, right: measureGrid(make('b', 0.2)).downbeat, few: measureGrid(make('c', 1.2, 3)).downbeat, start: songParts(make('a', 1.2))[1].start }
+  })
+  expect(result.half).toBeCloseTo(1.2, 2)
+  expect(result.right).toBeCloseTo(0.2, 2)
+  expect(result.few).toBeCloseTo(0.2, 2)
+  expect(result.start).toBeCloseTo(17.2, 2)
 })
 
 test('a song goes to the Trash with a warning, and its track leaves the mix', async ({ page }) => {
