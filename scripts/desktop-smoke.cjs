@@ -39,6 +39,26 @@ async function main() {
     const pickers = await page.evaluate(() => [typeof window.showDirectoryPicker, typeof window.showSaveFilePicker])
     if (pickers.some(value => value !== 'function')) throw new Error('Desktop file pickers are unavailable: ' + pickers.join(', '))
     console.log('Desktop window opened; file picker APIs are available.')
+    // A dropped file needs the same permission as one chosen in the save window, and it needs no click in a system window.
+    const target = path.join(library, 'saved.mp3'), devtools = await page.context().newCDPSession(page)
+    await fs.writeFile(target, '')
+    await page.evaluate(() => {
+      addEventListener('dragover', event => event.preventDefault(), true)
+      addEventListener('drop', event => {
+        event.preventDefault(); event.stopImmediatePropagation()
+        window.savedFile = event.dataTransfer.items[0].getAsFileSystemHandle().then(async file => {
+          const out = await file.createWritable()
+          await out.write('sound'); await out.close()
+          return 'saved'
+        }).catch(error => String(error))
+      }, { capture: true, once: true })
+    })
+    for (const type of ['dragEnter', 'dragOver', 'drop'])
+      await devtools.send('Input.dispatchDragEvent', { type, x: 400, y: 300, data: { items: [], files: [target], dragOperationsMask: 1 } })
+    const written = await page.evaluate(() => window.savedFile)
+    if (written !== 'saved' || await fs.readFile(target, 'utf8') !== 'sound') throw new Error('Desktop file saving is not allowed: ' + written)
+    await fs.rm(target)
+    console.log('A chosen file can be written.')
     await page.getByRole('region', { name: 'Library' }).getByText('Test song').click()
     await page.getByRole('button', { name: 'Add all stems from Test song' }).click()
     await page.getByText('1 stem', { exact: true }).waitFor({ timeout: 10000 })

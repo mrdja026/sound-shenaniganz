@@ -42,6 +42,10 @@ export async function loadTake({ id, ratio, semitones }: Want, signal: AbortSign
   const response = await request(`/api/studio/stretch/${id}?ratio=${ratio}&semitones=${semitones}${cachedOnly ? '&cached=1' : ''}`, { signal }, 'Could not change the tempo of a stem.')
   return response.status === 204 ? null : { bytes: await response.arrayBuffer(), gain: Number(response.headers.get('X-Gain')) || 1 }
 }
+export async function exportMix(sound: Float32Array<ArrayBuffer>, about: { format: string, title: string, bpm: number, key: string }) {
+  const query = new URLSearchParams({ ...about, bpm: String(about.bpm) })
+  return (await request('/api/studio/export?' + query, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream' }, body: sound }, 'The mix could not be saved.')).arrayBuffer()   // not blob(): the desktop window fails on large ones
+}
 export const trashSong = (id: string) => request('/api/studio/trash/' + id, { method: 'POST' }, 'Could not move the song to the Trash.')
 export async function loadPeaks(id: string): Promise<Peaks> {
   const data = new Uint8Array(await (await request('/api/studio/peaks/' + id, {}, 'Could not draw a waveform.')).arrayBuffer())

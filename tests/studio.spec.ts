@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { nameParts } from '../server/parts'
 
@@ -825,6 +826,7 @@ function notesFile(seconds: number, up: number) {
   return Buffer.from(data.buffer)
 }
 test('Make mashup: two songs, three versions, simple changes, and Edit makes a separate mix', async ({ page }) => {
+  await choosePlaces(page)
   await makeSong('Studio singer', 100)
   await makeSong('Studio band', 100)
   // Everybody in these songs sings from the ninth bar to the fortieth.
@@ -876,6 +878,11 @@ test('Make mashup: two songs, three versions, simple changes, and Edit makes a s
     expect(track.volume).toBeCloseTo(voice(first)[i].volume * 10 ** (-6 / 20), 4)
     track.sections.forEach((section, k) => expect(section.start - voice(first)[i].sections[k].start).toBeCloseTo(1.02, 4))
   })
+  // One version as a file, named after both songs.
+  await versions.nth(2).getByRole('button', { name: 'Export' }).click()
+  await page.locator('#pop').getByRole('button', { name: 'MP3' }).click()
+  await expect(page.locator('#toast')).toHaveText('Saved: Studio singer × Studio band (Short).mp3', { timeout: 30000 })
+  expect((await savedFile(page, 'Studio singer × Studio band (Short).mp3'))!.length / 40000).toBeGreaterThan(40)
   // Edit opens a copy. Changes there do not reach the mashup.
   await versions.nth(2).getByRole('button', { name: 'Edit' }).click()
   await expect(page.locator('#tl')).toBeVisible()
@@ -916,6 +923,98 @@ test('the helper hears the notes of the voice, the bass and the chords, and dama
   const store = await (await request.get('/api/studio/projects', { headers })).json() ?? { version: 1, active: '', projects: [] }, project = { id: crypto.randomUUID(), name: 'Mix', bpm: 120, key: null, tracks: [] }
   for (const mashup of [null, {}, { vocals: 'a', music: 'b', versions: [] }, { vocals: 'a', music: 'b', versions: [{ project: { ...project, bpm: -3 } }] }])
     expect((await request.put('/api/studio/projects', { headers, data: { ...store, projects: [project], active: project.id, mashup } })).status()).toBe(400)
+})
+
+// The window for choosing a place cannot be used in a test, so files go to a private folder of the browser.
+const choosePlaces = (page: Page) => page.addInitScript(() => {
+  const asked: string[] = []
+  Object.assign(window, { asked, cancel: false, showSaveFilePicker: async (options: { suggestedName: string }) => {
+    asked.push(options.suggestedName)
+    if ((window as unknown as { cancel: boolean }).cancel) throw new DOMException('Closed', 'AbortError')
+    return (await navigator.storage.getDirectory()).getFileHandle(options.suggestedName, { create: true })
+  } })
+})
+const savedFile = async (page: Page, name: string) => {
+  const bytes = await page.evaluate(async name => { const file = await (await navigator.storage.getDirectory()).getFileHandle(name).then(handle => handle.getFile()).catch(() => null); return file && [...new Uint8Array(await file.arrayBuffer())] }, name)
+  return bytes && Buffer.from(bytes)
+}
+// How loud one tone is in a 16-bit stereo WAV between two moments.
+function toneIn(wav: Buffer, hertz: number, from: number, to: number) {
+  const start = wav.indexOf('data') + 8
+  let x = 0, y = 0
+  for (let i = Math.round(from * 44100); i < Math.round(to * 44100); i++) { const value = wav.readInt16LE(start + i * 4) / 32768, angle = 2 * Math.PI * hertz * i / 44100; x += value * Math.cos(angle); y += value * Math.sin(angle) }
+  return 2 * Math.hypot(x, y) / Math.round((to - from) * 44100)
+}
+test('Export saves the mix as a file, as it sounds, and a failed save leaves nothing behind', async ({ page }) => {
+  await choosePlaces(page)
+  await makeSong('Studio file')
+  await ready(page, 'Studio file')
+  const save = page.locator('#export'), format = (name: string) => page.locator('#pop').getByRole('button', { name })
+  await expect(save).toBeDisabled()
+  await card(page, 'Studio file').getByRole('button', { name: 'Add to mix' }).click()
+  await page.locator('.songrow').getByRole('button', { name: 'Vocals' }).click()
+  await save.click()
+  await format('WAV').click()
+  await expect(page.locator('#toast')).toHaveText('Saved: My first mix.wav')
+  await expect(save).toHaveText('Export')
+  const wav = (await savedFile(page, 'My first mix.wav'))!, length = (wav.length - wav.indexOf('data') - 8) / 4 / 44100
+  expect([wav.toString('latin1', 0, 4), wav.readUInt16LE(20), wav.readUInt16LE(22), wav.readUInt32LE(24), wav.readUInt16LE(34)]).toEqual(['RIFF', 1, 2, 44100, 16])
+  expect(length).toBeCloseTo(33.5, 1)   // the song is moved by 1.5 s, so its first bar starts on a bar of the mix
+  // Only the vocals (440 Hz) are in the file, and no drums (100 Hz).
+  expect(toneIn(wav, 440, 10, 12)).toBeGreaterThan(0.2)
+  expect(toneIn(wav, 100, 10, 12)).toBeLessThan(0.001)
+  await save.click()
+  await format('MP3').click()
+  await expect(page.locator('#toast')).toHaveText('Saved: My first mix.mp3')
+  const mp3 = (await savedFile(page, 'My first mix.mp3'))!
+  expect(mp3.toString('latin1', 0, 3)).toBe('ID3')
+  expect(mp3.length / 40000).toBeCloseTo(length, 0)   // 320 kbit/s
+  // Closing the window for choosing a place is not an error.
+  await page.evaluate(() => { (window as unknown as { cancel: boolean }).cancel = true })
+  await save.click()
+  await format('MP3').click()
+  await expect(save).toBeEnabled()
+  // When something goes wrong, a new file is removed and an older one stays as it was.
+  await page.evaluate(() => { (window as unknown as { cancel: boolean }).cancel = false })
+  await page.route('**/api/studio/export?*', route => route.fulfill({ status: 500, body: 'The disk is full.' }))
+  await save.click()
+  await format('MP3').click()
+  await expect(page.locator('#toast')).toHaveText('The disk is full.')
+  expect((await savedFile(page, 'My first mix.mp3'))!.length).toBe(mp3.length)
+  await page.evaluate(async () => (await navigator.storage.getDirectory()).removeEntry('My first mix.mp3'))
+  await save.click()
+  await format('MP3').click()
+  await expect(save).toBeEnabled()
+  expect(await savedFile(page, 'My first mix.mp3')).toBeNull()
+})
+test('saved files are equally loud, never too loud, and carry the tempo and the key', async ({ request }) => {
+  const headers = { 'X-Stem-Request': '1', 'Content-Type': 'application/octet-stream' }, rate = 44100
+  // A soft chord with a loud hit every half second, at two very different levels.
+  const song = (size: number) => { const data = new Float32Array(rate * 12 * 2); for (let i = 0; i < data.length / 2; i++) { const t = i / rate, hit = t % 0.5; data[2 * i] = data[2 * i + 1] = size * (0.25 * Math.sin(2 * Math.PI * 220 * t) + 0.2 * Math.sin(2 * Math.PI * 331 * t) + 0.55 * Math.exp(-hit * 40) * Math.sin(2 * Math.PI * 90 * hit)) } return Buffer.from(data.buffer) }
+  const post = (data: Buffer, query = 'format=wav') => request.post('/api/studio/export?title=A%20%C3%97%20B&bpm=98.5&key=F%23m&' + query, { headers, data, timeout: 30000 })
+  const work = async () => (await readdir(tmpdir())).filter(name => name.startsWith('shenaniganz-export-') && !others.includes(name)), others: string[] = [], old = join(tmpdir(), 'shenaniganz-export-test'), day = new Date(Date.now() - 86400_000)
+  others.push(...await work())
+  await mkdir(old)
+  await utimes(old, day, day)
+  const levels = []
+  for (const size of [0.1, 1.5]) {
+    const wav = await (await post(song(size))).body(), from = wav.indexOf('data') + 8
+    let top = 0, sum = 0
+    for (let i = from; i + 1 < wav.length; i += 2) { const value = wav.readInt16LE(i) / 32768; top = Math.max(top, Math.abs(value)); sum += value * value }
+    expect(top).toBeLessThan(0.875)   // -1.2 dB
+    expect((wav.length - from) / 4).toBe(rate * 12)
+    levels.push(10 * Math.log10(sum / ((wav.length - from) / 2)))
+  }
+  expect(Math.abs(levels[0] - levels[1])).toBeLessThan(0.1)
+  const mp3 = (await (await post(song(0.5), 'format=mp3')).body()).toString('latin1', 0, 600)
+  for (const text of ['TIT2', 'TBPM', '98.5', 'TKEY', 'F#m']) expect(mp3).toContain(text)
+  const silent = await post(Buffer.alloc(rate * 8))
+  expect([silent.status(), await silent.text()]).toEqual([500, 'The mix is silent.'])
+  expect((await post(Buffer.alloc(10))).status()).toBe(400)
+  expect((await post(song(0.5), 'format=exe')).status()).toBe(400)
+  expect((await request.post('/api/studio/export?format=mp3', { data: song(0.5) })).status()).toBe(403)
+  // Nothing stays in the folder for temporary files, not even from an app that was closed while saving.
+  expect(await work()).toEqual([])
 })
 
 test('a song goes to the Trash with a warning, and its track leaves the mix', async ({ page }) => {

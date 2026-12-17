@@ -3,6 +3,7 @@ import { KEY_VERSION } from '../analysis'
 import { checkDuplicates, saveJob, SaveError, separate, SONG_EXTENSIONS, type PendingSave } from '../separate'
 import { analyzeSong, correctBpm, correctKey, findParts, giveParts, loadLibrary, loadPeaks, loadProjects, loadTake, renamePart, renameSong, updateKey, saveProjects, trashSong, type Peaks, type Store } from './api'
 import { Engine } from './engine'
+import { saveMix, type Format } from './export'
 import { mashScreen } from './mash-screen'
 import { canPlay, canSing } from './mashup'
 import { addSong, ALL, audible, BAR, clear, copyTargets, duplicateSection, findSection, fitSemitones, followKey, freeStart, INSTRUMENTAL, keyLabel, keyName, KEYS, keysFit, magnet, measuredKeys, measureGrid, MIN_BEATS, mixBpm, newId, newProject,
@@ -32,6 +33,7 @@ $('#app').innerHTML = `
   <div class="box" title="Tempo of the whole mix. Every song with SYNC on follows it. Shift-click − or + for small steps."><label>TEMPO</label><button id="slower" aria-label="Slower">−</button><button class="val num" id="bpm" aria-label="Tempo of the mix"></button><button id="faster" aria-label="Faster">+</button></div>
   <div class="box" title="Key of the whole mix. Songs with AUTO on shift to fit it."><label>KEY</label><button class="val" id="key" aria-label="Key of the mix"></button></div>
   <span class="sp"></span>
+  <button id="export" title="Save the whole mix as an MP3 or WAV file">Export</button>
   <div id="meter" title="Output level"><i><u></u></i><i><u></u></i><span>Output</span></div>
  </header>
  <aside id="side" class="card">
@@ -137,7 +139,7 @@ async function flush(): Promise<boolean> {
 // The desktop window asks this before it closes.
 ;(window as unknown as { saveWorkspaceBeforeClose: () => Promise<boolean | 'busy'> }).saveWorkspaceBeforeClose = async () => {
   const saved = await flush()
-  return saved && jobs.some(job => !job.error) ? 'busy' : saved
+  return saved && (exporting || jobs.some(job => !job.error)) ? 'busy' : saved
 }
 
 /* ---------- changes and undo ---------- */
@@ -854,7 +856,7 @@ function drawPlay() {
 function draw() {
   drawList()
   if (simple) { mash.draw(); drawPlay(); drawHead(); return }
-  drawTools(); drawRows(); drawMix(); drawPlay(); layout()
+  drawTools(); drawRows(); drawMix(); drawPlay(); drawExport(); layout()
 }
 
 /* ---------- actions ---------- */
@@ -985,6 +987,30 @@ function pop(at: HTMLElement, html: string) {
   return box
 }
 const closePop = () => { $('#pop').style.display = 'none' }
+// What is being saved right now: the id of the mix and how far it is.
+let exporting: { id: string, text: string } | null = null
+function drawExport() {
+  const button = $<HTMLButtonElement>('#export')
+  button.disabled = !!exporting || !project.tracks.some(track => track.sections.length)
+  button.textContent = exporting ? 'Saving…' : 'Export'
+  button.title = exporting?.text ?? 'Save the whole mix as an MP3 or WAV file'
+  if (simple) mash.draw()
+}
+function pickFormat(at: HTMLElement, mix: Project, name: string) {
+  const box = pop(at, `<h4>Save as a file</h4><button class="it" data-format="mp3">MP3<span class="k">for phones and sharing</span></button><button class="it" data-format="wav">WAV<span class="k">full quality, a larger file</span></button><p>The loudness is evened out, so the file is as loud as other songs.</p>`)
+  box.querySelectorAll<HTMLElement>('[data-format]').forEach(button => { button.onclick = () => { closePop(); void exportAs(mix, name, button.dataset.format as Format) } })
+}
+async function exportAs(mix: Project, name: string, format: Format) {
+  if (exporting) return
+  const step = (text: string) => { exporting = { id: mix.id, text }; drawExport() }
+  step('Choose a place…')
+  try {
+    const file = await saveMix(mix, name, format, song, wanted => engine.finished(wanted), step)
+    if (file) toast('Saved: ' + file)
+  } catch (error) { toast(message(error)) }
+  exporting = null
+  drawExport()
+}
 addEventListener('mousedown', event => { if (!(event.target as Element).closest('#pop')) closePop() }, true)
 function ask(at: HTMLElement, title: string, value: string, done: (text: string) => void) {
   const box = pop(at, `<h4>${esc(title)}</h4><input type="text" maxlength="200" aria-label="${esc(title)}" value="${esc(value)}"><button class="main">Save</button>`), input = within<HTMLInputElement>(box, 'input')
@@ -1142,6 +1168,7 @@ $<HTMLInputElement>('#q').oninput = event => { view.query = (event.currentTarget
 $('#play').onclick = () => void togglePlay()
 $('#home').onclick = () => { engine.seek(0); if (simple) return drawHead(); view.beat = 0; view.x = 0; layout() }
 document.querySelectorAll<HTMLElement>('#screen button').forEach(button => { button.onclick = () => { if ((button.dataset.v === 'mash') === simple) return; showScreen(!simple); queueSave() } })
+$('#export').onclick = event => pickFormat(event.currentTarget as HTMLElement, project, project.name)
 $('#undo').onclick = () => travel(undo, redo)
 $('#redo').onclick = () => travel(redo, undo)
 $('#cut').onclick = cut
@@ -1225,7 +1252,8 @@ async function start() {
   engine.update(heard())
 }
 const mash = mashScreen($('#mash'), {
-  song, library: () => library, store: () => store, save: queueSave, draw, toast, pop, closePop, dragged: () => dragged, doubtful,
+  song, library: () => library, store: () => store, keep: queueSave, draw, toast, pop, closePop, dragged: () => dragged, doubtful,
+  save: (version, name, at) => pickFormat(at, version, name), saving: () => exporting,
   waiting: id => analyzing.get(id) ?? (listening.has(id) ? 'Finding the parts of the song' : ''),
   play: restart => { if (restart) engine.seek(0); if (!engine.playing) void togglePlay() }, stop: () => { if (engine.playing) engine.pause() }, playing: () => engine.playing, preparing: () => starting,
   seek: seconds => { engine.seek(seconds); drawHead() }, update: () => engine.update(heard()),

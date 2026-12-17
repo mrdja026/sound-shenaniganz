@@ -3,7 +3,7 @@ import { channelGain, mixBpm, projectEnd, runs, semitones, speed, STEMS, stemOf,
 export const SAMPLE_RATE = 44100
 const EDGE = 0.005
 const SWAP = 0.012
-// Room for two full songs at once. A real limiter comes with the export step.
+// Room for two full songs at once. A saved file gets its final loudness and a limiter on the server.
 export const HEADROOM = 0.7
 
 type Songs = (id: string) => LibrarySong | undefined
@@ -162,11 +162,7 @@ export class Engine {
       if (signal.aborted) return false
       const sound = await this.fetchTake(item, signal, cachedOnly)
       if (!sound) return false
-      const buffer = await this.context.decodeAudioData(sound.bytes)
-      if (sound.gain !== 1) for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
-        const data = buffer.getChannelData(channel)
-        for (let i = 0; i < data.length; i++) data[i] *= sound.gain
-      }
+      const buffer = await this.decode(sound)
       if (signal.aborted) return false
       const list = this.takes.get(item.id) ?? []
       if (!list.some(take => exact(take, item))) list.push({ ratio: item.ratio, semitones: item.semitones, buffer })
@@ -189,6 +185,29 @@ export class Engine {
     }
     if (this.active) this.restart(true)
     this.onLoad()
+  }
+
+  // Every sound that a project needs, exactly as it should be. Used for saving, also when another project is open.
+  async finished(project: Project): Promise<Takes> {
+    const found = new Map<string, Take>()
+    await Promise.all([...this.wants(project)].map(([key, want]) => this.slot(async () => {
+      let take = this.takes.get(want.id)?.find(item => exact(item, want))
+      if (!take) {
+        const sound = await this.fetchTake(want, new AbortController().signal, false)
+        if (!sound) throw new Error('A stem could not be prepared.')
+        take = { ratio: want.ratio, semitones: want.semitones, buffer: await this.decode(sound) }
+      }
+      found.set(key, take)
+    })))
+    return want => found.get(keyOf(want))
+  }
+  private async decode({ bytes, gain }: { bytes: ArrayBuffer, gain: number }) {
+    const buffer = await this.context.decodeAudioData(bytes)
+    if (gain !== 1) for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+      const data = buffer.getChannelData(channel)
+      for (let i = 0; i < data.length; i++) data[i] *= gain
+    }
+    return buffer
   }
 
   // Keeps the sound in step with the project. Only stems of songs in the mix stay in memory.

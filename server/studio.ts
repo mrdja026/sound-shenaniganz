@@ -6,6 +6,7 @@ import { dirname, join, resolve, sep } from 'node:path'
 import type { Connect } from 'vite'
 import { KEY_VERSION, keyByLabel } from '../app/analysis'
 import { runAnalysis } from './analysis'
+import { exportRoute } from './export'
 import { KINDS, nameParts, type Part } from './parts'
 import { watch } from './python'
 
@@ -350,6 +351,7 @@ export function createStudio(root: string, options: Options = {}): Connect.NextH
         res.setHeader('X-Gain', String(1 / STORED_GAIN))
         return void res.end(data)
       }
+      if (action === 'export' && req.method === 'POST') return void await exportRoute(req, res)
       if (action === 'trash' && req.method === 'POST') {
         const song = (await songs()).find(item => item.id === id)
         if (!song) return void res.writeHead(404).end('This song is no longer in the library.')

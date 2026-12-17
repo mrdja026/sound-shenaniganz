@@ -5,11 +5,11 @@ import { keyName, measureGrid, projectEnd, sectionEnd, songGrid, songKey, songPa
 // The simple screen: whose singing, whose music, and three finished versions to choose from.
 
 type Host = {
-  song: (id: string) => LibrarySong | undefined, library: () => LibrarySong[], store: () => Store, save: () => void, draw: () => void, toast: (text: string) => void
+  song: (id: string) => LibrarySong | undefined, library: () => LibrarySong[], store: () => Store, keep: () => void, draw: () => void, toast: (text: string) => void
   // '' when the program knows everything it needs about a song, otherwise what it is still doing.
   waiting: (id: string) => string, pop: (at: HTMLElement, html: string) => HTMLElement, closePop: () => void, dragged: () => string | null
   play: (restart: boolean) => void, stop: () => void, playing: () => boolean, preparing: () => boolean, seek: (seconds: number) => void, update: () => void
-  edit: (project: Project, name: string) => void, doubtful: (song: LibrarySong | undefined) => { typed: number, found: number } | null, useMeasured: (id: string) => Promise<void>
+  edit: (project: Project, name: string) => void, save: (project: Project, name: string, at: HTMLElement) => void, saving: () => { id: string, text: string } | null, doubtful: (song: LibrarySong | undefined) => { typed: number, found: number } | null, useMeasured: (id: string) => Promise<void>
 }
 type Role = 'vocals' | 'music'
 // seen: what was known about both songs when the mashup was made.
@@ -65,7 +65,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
       const length = (item: LibrarySong, heard: Notes) => item.duration ?? heard.data.length / 40 / heard.rate
       const result = makeMashup(vocals, music, { vocals: voice, music: under }, { vocals: length(vocals, voice), music: length(music, under) })
       host.store().mashup = { ...result, active: result.versions[0].id, level: 0, timing: 0, seen: facts(vocals, music) }
-      host.save()
+      host.keep()
     } catch (error) { problem = error instanceof Error ? error.message : String(error) }
     working = false
     host.update()
@@ -74,7 +74,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
   function pickVersion(id: string, play: boolean) {
     const item = made()!, same = item.active === id
     if (same && host.playing()) { if (play) host.stop(); return draw() }
-    if (!same) { host.stop(); item.active = id; host.save(); host.seek(0) }
+    if (!same) { host.stop(); item.active = id; host.keep(); host.seek(0) }
     host.update()
     if (play) host.play(!same)
     host.draw()
@@ -86,7 +86,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
     const change = 10 ** ((level - item.level) / 20)
     for (const { project } of item.versions) project.tracks[1].volume = Math.min(2, project.tracks[1].volume * change)
     item.level = level
-    host.save()
+    host.keep()
     host.update()
   }
   function move(milliseconds: number) {
@@ -98,7 +98,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
     }
     for (const { project } of item.versions) for (const section of project.tracks[1].sections) section.start += toBeats(project, milliseconds / 1000)
     item.timing = Math.round((item.timing + milliseconds) * 10) / 10
-    host.save()
+    host.keep()
     host.update()
     draw()
   }
@@ -166,10 +166,13 @@ export function mashScreen(root: HTMLElement, host: Host) {
     const list = make('<div class="versions"></div>')
     for (const version of item.versions) {
       const on = version.id === active.id, playing = on && host.playing(), wait = on && host.preparing()
+      const busy = host.saving(), saving = busy?.id === version.project.id
       const card = make(`<div class="version ${on ? 'on' : ''}" data-id="${version.id}"><button class="listen ${playing ? 'playing' : ''}" aria-label="${playing ? 'Pause' : 'Play'} ${esc(version.name)}">${playing ? '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 2h3.6v12H3zM9.4 2H13v12H9.4z"/></svg>' : '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 1.5v13l11-6.5z"/></svg>'}</button>
-        <div class="what"><b>${esc(version.name)}<span class="num">${clock(toSeconds(version.project, projectEnd(version.project)))}</span></b><span>${wait ? 'Preparing the sound. The first time takes a little longer…' : esc(version.about)}</span></div>${map(version.project)}<button class="change" title="Open this version on the Edit screen. The mashup here stays as it is.">Edit</button></div>`)
+        <div class="what"><b>${esc(version.name)}<span class="num">${clock(toSeconds(version.project, projectEnd(version.project)))}</span></b><span>${saving ? `<em>${esc(busy!.text)}</em>` : wait ? 'Preparing the sound. The first time takes a little longer…' : esc(version.about)}</span></div>${map(version.project)}<div class="last"><button class="save" ${busy ? 'disabled' : ''} title="Save this version as an MP3 or WAV file">Export</button><button class="change" title="Open this version on the Edit screen. The mashup here stays as it is.">Edit</button></div></div>`)
       card.querySelector<HTMLElement>('.listen')!.onclick = () => pickVersion(version.id, true)
       card.querySelector<HTMLElement>('.change')!.onclick = () => host.edit(version.project, `${vocals!.name} × ${music!.name}`)
+      const save = card.querySelector<HTMLElement>('.save')!, name = `${vocals!.name} × ${music!.name}`
+      save.onclick = () => host.save(version.project, version === item.versions[0] ? name : `${name} (${version.name})`, save)
       const chart = card.querySelector<HTMLElement>('.map')!
       chart.onclick = event => { const box = chart.querySelector('.strip div')!.getBoundingClientRect(), part = Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)); if (!on) pickVersion(version.id, false); host.seek(part * toSeconds(version.project, projectEnd(version.project))); head() }
       list.append(card)

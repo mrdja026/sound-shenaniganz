@@ -24,8 +24,8 @@ async function openWindow() {
       try { saved = await window.webContents.executeJavaScript('window.saveWorkspaceBeforeClose ? window.saveWorkspaceBeforeClose() : false') } catch {}
       if (saved !== true) {
         const choice = dialog.showMessageBoxSync(window, { type: 'warning', buttons: ['Stay', 'Leave'], defaultId: 0, cancelId: 0,
-          title: saved === 'busy' ? 'Song not finished' : 'Unsaved workspace',
-          message: saved === 'busy' ? 'A song is still being added. Leave anyway?' : 'The workspace could not be saved. Leave anyway?' })
+          title: saved === 'busy' ? 'Not finished yet' : 'Unsaved workspace',
+          message: saved === 'busy' ? 'A song is still being added or saved. Leave anyway?' : 'The workspace could not be saved. Leave anyway?' })
         if (choice !== 1) { closingPending = false; quitting = false; return }
       }
       unloadApproved = true
@@ -87,7 +87,8 @@ app.whenReady().then(async () => {
   const local = await startServer(path.join(app.getAppPath(), 'app', 'dist'), libraryRoot, item => shell.trashItem(item))
   server = local.server
   origin = local.url
-  session.defaultSession.setPermissionCheckHandler((_contents, permission, requestOrigin) => permission === 'fileSystem' && requestOrigin === origin)
+  // Electron gives the origin with a slash at the end, so it cannot be compared as plain text.
+  session.defaultSession.setPermissionCheckHandler((_contents, permission, requestOrigin) => permission === 'fileSystem' && URL.canParse(requestOrigin) && new URL(requestOrigin).origin === origin)
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => callback(permission === 'fileSystem' && contents.getURL().startsWith(origin + '/')))
   await openWindow()
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) void openWindow() })
