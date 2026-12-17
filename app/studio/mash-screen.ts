@@ -106,7 +106,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
   const line = (item: LibrarySong) => { const grid = songGrid(item), key = songKey(item); return [grid && grid.bpm.toFixed(1) + ' BPM', key && keyName(key)].filter(Boolean).join(' · ') }
   function pickSong(role: Role, at: HTMLElement) {
     const list = host.library().filter(role === 'vocals' ? canSing : canPlay)
-    const box = host.pop(at, `<h4>${role === 'vocals' ? 'Whose vocals?' : 'Whose music?'}</h4>${list.length ? `<div class="scroll">${list.map(item => `<button class="it" data-id="${item.id}">${esc(item.name)}<span class="k">${esc(line(item))}</span></button>`).join('')}</div>` : '<p>Add a song first. Drop it on the left side.</p>'}`)
+    const box = host.pop(at, `<h4>${role === 'vocals' ? 'Whose vocals?' : 'Whose music?'}</h4>${list.length ? `<div class="scroll">${list.map(item => `<button class="it" data-id="${item.id}"><span class="n">${esc(item.name)}</span><span class="k">${esc(line(item))}</span></button>`).join('')}</div>` : '<p>Add a song first. Use “+ Add songs” on the left.</p>'}`)
     box.querySelectorAll<HTMLElement>('[data-id]').forEach(button => { button.onclick = () => { host.closePop(); choose(role, button.dataset.id!) } })
   }
   function slot(role: Role) {
@@ -137,7 +137,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
         const parts = songParts(song).filter(part => part.end > section.a + 1 && part.start < section.b - 1)
         return (parts.length ? parts : [{ kind: 'inst' as const, start: section.a, end: section.b }]).map(part => {
           const from = section.start + toBeats(project, (Math.max(part.start, section.a) - section.a) / rate), to = Math.min(sectionEnd(project, track, section), section.start + toBeats(project, (Math.min(part.end, section.b) - section.a) / rate))
-          return `<i class="k-${part.kind}" style="left:${from / end * 100}%;width:${(to - from) / end * 100}%" title="${index ? 'Vocals' : 'Music'}: ${PART_LABEL[part.kind]}"></i>`
+          return `<i class="k-${part.kind}" style="left:${from / end * 100}%;width:${(to - from) / end * 100}%" data-short="${PART_LABEL[part.kind][0]}" title="${index ? 'Vocals' : 'Music'}: ${PART_LABEL[part.kind]}"><span>${PART_LABEL[part.kind]}</span></i>`
         })
       })
       return `<div class="strip"><span>${index ? 'Vocals' : 'Music'}</span><div>${pieces.join('')}</div></div>`
@@ -168,7 +168,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
       const on = version.id === active.id, playing = on && host.playing(), wait = on && host.preparing()
       const busy = host.saving(), saving = busy?.id === version.project.id
       const card = make(`<div class="version ${on ? 'on' : ''}" data-id="${version.id}"><button class="listen ${playing ? 'playing' : ''}" aria-label="${playing ? 'Pause' : 'Play'} ${esc(version.name)}">${playing ? '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 2h3.6v12H3zM9.4 2H13v12H9.4z"/></svg>' : '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M3 1.5v13l11-6.5z"/></svg>'}</button>
-        <div class="what"><b>${esc(version.name)}<span class="num">${clock(toSeconds(version.project, projectEnd(version.project)))}</span></b><span>${saving ? `<em>${esc(busy!.text)}</em>` : wait ? 'Preparing the sound. The first time takes a little longer…' : esc(version.about)}</span></div>${map(version.project)}<div class="last"><button class="save" ${busy ? 'disabled' : ''} title="Save this version as an MP3 or WAV file">Export</button><button class="change" title="Open this version on the Edit screen. The mashup here stays as it is.">Edit</button></div></div>`)
+        <div class="what"><b>${esc(version.name)}<span class="num">${clock(toSeconds(version.project, projectEnd(version.project)))}</span></b><span>${saving ? `<em>${esc(busy!.text)}</em>` : wait ? 'Preparing the sound. The first time takes a little longer…' : esc(version.about)}</span></div>${map(version.project)}<div class="last"><button class="save" ${busy ? 'disabled' : ''} title="Save this version as an MP3 or WAV file">Export</button><button class="change" title="Change this version by hand. The mashup here stays as it is.">Open in editor</button></div></div>`)
       card.querySelector<HTMLElement>('.listen')!.onclick = () => pickVersion(version.id, true)
       card.querySelector<HTMLElement>('.change')!.onclick = () => host.edit(version.project, `${vocals!.name} × ${music!.name}`)
       const save = card.querySelector<HTMLElement>('.save')!, name = `${vocals!.name} × ${music!.name}`
@@ -179,7 +179,7 @@ export function mashScreen(root: HTMLElement, host: Host) {
     }
     const timing = item.timing ? `${signed(item.timing)} ms` : 'as made'
     const tune = make(`<div class="tune"><div><label for="voice">Vocal volume</label><div class="step"><span>Softer</span><input type="range" id="voice" min="-9" max="3" step="0.5" value="${item.level}" aria-label="Vocal volume"><span>Louder</span><b class="num" id="voicedb">${item.level ? signed(item.level) + ' dB' : '0 dB'}</b></div></div>
-      <div><label>Vocal timing</label><div class="step"><button data-ms="beat-" title="One beat earlier">− beat</button><button data-ms="-10" title="A little earlier">Earlier</button><b class="num">${timing}</b><button data-ms="10" title="A little later">Later</button><button data-ms="beat+" title="One beat later">+ beat</button></div></div></div>`)
+      <div><label>Vocal timing</label><div class="step"><button data-ms="beat-">1 beat earlier</button><button data-ms="-10" title="10 milliseconds">A bit earlier</button><b class="num">${timing}</b><button data-ms="10" title="10 milliseconds">A bit later</button><button data-ms="beat+">1 beat later</button></div></div></div>`)
     const slider = tune.querySelector('input')!
     slider.oninput = () => { setLevel(Number(slider.value)); tune.querySelector('#voicedb')!.textContent = (Number(slider.value) ? signed(Number(slider.value)) : '0') + ' dB' }
     slider.ondblclick = () => { setLevel(0); draw() }
