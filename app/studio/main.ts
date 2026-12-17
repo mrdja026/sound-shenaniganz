@@ -25,6 +25,7 @@ const LANES = '<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><
 
 // Keys and places have other names on Windows.
 const MAC = /Mac/.test(navigator.platform)
+document.documentElement.classList.toggle('pc', !MAC)
 const local = (text: string) => MAC ? text : text.replace(/⌘/g, 'Ctrl+').replace(/\bCmd\b/g, 'Ctrl').replace(/\bOption\b/g, 'Alt').replace(/⌫/g, 'Del').replace(/\bTrash\b/g, 'Recycle Bin')
 
 $('#app').innerHTML = local(`
@@ -1110,7 +1111,7 @@ $('#proj').onclick = event => mixMenu(event.currentTarget as HTMLElement)
 $('#new').onclick = newMix
 function askTrash(at: HTMLElement, item: LibrarySong) {
   const here = project.tracks.some(track => track.songId === item.id), others = store.projects.filter(entry => entry !== project && entry.tracks.some(track => track.songId === item.id))
-  const box = pop(at, `<h4>Move “${esc(item.name)}” ${local('to the Trash')}?</h4><p>${local('The separated stems go to the Trash')}, so you can still get them back. Your original song file is not touched.${here ? ' Its tracks are removed from this mix.' : ''}${others.length ? ` It is also used in ${others.map(entry => '“' + esc(entry.name) + '”').join(', ')}.` : ''}</p><button class="main">Move to Trash</button>`)
+  const box = pop(at, `<h4>Move “${esc(item.name)}” ${local('to the Trash')}?</h4><p>${local('The separated stems go to the Trash')}, so you can still get them back. Your original song file is not touched.${here ? ' Its tracks are removed from this mix.' : ''}${others.length ? ` It is also used in ${others.map(entry => '“' + esc(entry.name) + '”').join(', ')}.` : ''}</p><button class="main">${local('Move to Trash')}</button>`)
   within(box, '.main').onclick = async () => {
     closePop()
     try {

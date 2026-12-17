@@ -40,7 +40,8 @@ async function main() {
     if (pickers.some(value => value !== 'function')) throw new Error('Desktop file pickers are unavailable: ' + pickers.join(', '))
     console.log('Desktop window opened; file picker APIs are available.')
     // A dropped file needs the same permission as one chosen in the save window, and it needs no click in a system window.
-    const target = path.join(library, 'saved.mp3'), devtools = await page.context().newCDPSession(page)
+    // Chromium never lets a page write into the Windows temporary folder, so this one is in the project.
+    const target = path.resolve('media/saved-by-the-check.mp3'), devtools = await page.context().newCDPSession(page)
     await fs.writeFile(target, '')
     await page.evaluate(() => {
       addEventListener('dragover', event => event.preventDefault(), true)
