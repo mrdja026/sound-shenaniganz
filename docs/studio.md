@@ -12,23 +12,32 @@ The desktop app opens the studio. Set `SHENANIGANZ_CLASSIC=1` to open the origin
 
 Mixes are saved in `<library>/.studio/projects.json`. Changed audio and analysis results are cached next to it. Song files and existing workspaces are not modified.
 
-## Native helpers (macOS only for now)
+## Native helpers
 
-Four small C++ programs change the tempo and pitch of a stem, find the parts of a song, find its key, and listen to its notes. They use Apple's Accelerate framework, so they build only on a Mac with the Xcode command line tools:
+Four small C++ programs change the tempo and pitch of a stem, find the parts of a song, find its key, and listen to its notes. Build them once before `npm run dev`, and before `npm run desktop:package` or `npm run desktop:installer`:
 
 ```sh
 npm run native:build
 ```
 
-Run this once before `npm run dev`, and before `npm run desktop:package` or `npm run desktop:installer`. The result goes to `media/desktop-build/stretch/`, and the packaged app takes it from there.
+On a Mac this needs the Xcode command line tools. On Windows it needs the Zig compiler, which is a Python package and does not need Visual Studio:
 
-**There is no Windows build of these helpers yet.** Without them the studio cannot change tempo or key, and cannot find song parts, so on Windows keep using the original interface.
+```powershell
+python -m pip install ziglang==0.17.1
+npm run native:build
+```
+
+The script looks for Zig in `media/desktop-env`, `media/bench-env`, and then in the Python on PATH. The result goes to `media/desktop-build/stretch/`, and the packaged app takes it from there.
+
+On a Mac the calculations are done by Apple's Accelerate framework. `native/platform.h` contains the same few functions for other systems. `tests/native.spec.ts` checks that both give the same key, beats, parts, notes and tempo change.
 
 ## Tests
 
 ```sh
-npx playwright test tests/studio.spec.ts tests/mashup.spec.ts --workers=1
+npx playwright test tests/native.spec.ts tests/studio.spec.ts tests/mashup.spec.ts --workers=1
 ```
+
+After packaging, `node scripts/studio-smoke.cjs --made` checks the whole app with songs it makes itself: separation, analysis, playback, saving on exit, and a mashup in a new tempo.
 
 ## Third-party code and models
 

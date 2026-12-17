@@ -4,7 +4,7 @@ Sound Shenaniganz is a local desktop app for separating songs into stems, combin
 
 For the Electron desktop build and installer, see [Desktop builds](docs/desktop.md).
 
-The desktop app opens the [studio screen](docs/studio.md). It needs native helpers that currently build only on a Mac (`npm run native:build`).
+The desktop app opens the [studio screen](docs/studio.md). It needs native helpers, which are built with `npm run native:build`.
 
 ## Build an Apple Silicon DMG
 

@@ -2,7 +2,7 @@
 //   shenaniganz-parts <parts-model.bin> [number of models]
 //   stdin: 32-bit float at 44.1 kHz, four channels in this order: bass, drums, everything else, vocals. stdout: JSON.
 // The network is All-In-One by Taejun Kim and Juhan Nam (MIT), computed here directly, without Python.
-#include <Accelerate/Accelerate.h>
+#include "platform.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

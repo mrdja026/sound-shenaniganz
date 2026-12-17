@@ -76,7 +76,7 @@ app.whenReady().then(async () => {
   fs.mkdirSync(modelDir, { recursive: true })
   if (!fs.existsSync(path.join(modelDir, modelName)) && fs.existsSync(modelSource))
     fs.copyFileSync(modelSource, path.join(modelDir, modelName))
-  process.env.SHENANIGANZ_STRETCH = path.join(app.isPackaged ? path.join(process.resourcesPath, 'stretch') : path.resolve('media/desktop-build/stretch'), 'shenaniganz-stretch')
+  process.env.SHENANIGANZ_STRETCH = path.join(app.isPackaged ? path.join(process.resourcesPath, 'stretch') : path.resolve('media/desktop-build/stretch'), process.platform === 'win32' ? 'shenaniganz-stretch.exe' : 'shenaniganz-stretch')
   process.chdir(data)
   process.env.SHENANIGANZ_PROCESSOR = path.join(processorDir, process.platform === 'win32' ? 'processor.exe' : 'processor')
   process.env.NUMBA_CACHE_DIR = path.join(data, 'numba-cache')

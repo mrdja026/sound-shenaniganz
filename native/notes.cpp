@@ -3,7 +3,7 @@
 //   stdin: 32-bit float at 44.1 kHz, four channels in this order: bass, drums, everything else, vocals.
 //   stdout: 32-bit floats. First 1 (version), 20 (rows per second), tuning of the music and of the voice in cents.
 //   Then one row per 50 ms: loudness of the four channels in dB (K-weighted), then 12 notes from C to B for the voice, the bass and the chords.
-#include <Accelerate/Accelerate.h>
+#include "platform.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

@@ -23,7 +23,11 @@ const PAUSE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColo
 const SPARK = '<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M8 2l1.7 4.8 4.8 1.700-4.800 1.700L8 15l-1.700-4.800L1.500 8.500l4.800-1.700zM15.500 12l.9 2.600 2.600.9-2.600.9-.9 2.600-.9-2.600-2.600-.9 2.600-.9z"/></svg>'
 const LANES = '<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><rect x="1" y="3" width="11" height="4" rx="1.200"/><rect x="6" y="8.500" width="13" height="4" rx="1.200"/><rect x="3" y="14" width="9" height="4" rx="1.200"/></svg>'
 
-$('#app').innerHTML = `
+// Keys and places have other names on Windows.
+const MAC = /Mac/.test(navigator.platform)
+const local = (text: string) => MAC ? text : text.replace(/⌘/g, 'Ctrl+').replace(/\bCmd\b/g, 'Ctrl').replace(/\bOption\b/g, 'Alt').replace(/⌫/g, 'Del').replace(/\bTrash\b/g, 'Recycle Bin')
+
+$('#app').innerHTML = local(`
  <header id="bar">
  <nav id="modes"><span class="app">Sound Shenaniganz</span><span id="screen" role="group" aria-label="Part of the program"><button data-v="mash" disabled>${SPARK}Quick mashup</button><button data-v="edit" disabled>${LANES}Editor</button></span><span class="saved" id="saved" role="status"></span></nav>
  <div id="top">
@@ -56,7 +60,7 @@ $('#app').innerHTML = `
   <div id="rows"></div>
  </main>
  <section id="mix" class="card" aria-label="Selection"></section>
- <section id="mash" class="card" aria-label="Make a mashup"></section>`
+ <section id="mash" class="card" aria-label="Make a mashup"></section>`)
 document.body.append(make('<div id="pop"></div>'), make('<div id="toast" role="status"></div>'), make('<div id="over">Drop to add songs</div>'),
   make(`<div id="start" role="dialog" aria-label="What do you want to do?"><button class="first" data-v="mash" disabled>${SPARK}<b>Make a quick mashup</b><span>Pick two songs, the program does the rest</span></button><button data-v="edit" disabled>${LANES}<b>Open editor</b><span></span></button></div>`))
 
@@ -487,7 +491,7 @@ function drawRows() {
   }
   if (!project.tracks.length) {
     const others = store.projects.filter(item => item !== project && item.tracks.length).length
-    const box = make(`<div id="welcome"><b>${library.length ? 'This mix is empty' : 'Start by adding a song on the left'}</b>${library.length ? 'Drag a song from the list into it. The first song sets the tempo.' : 'It is split into vocals, drums, bass, guitar, piano and other. Your files stay on this Mac.'}${library.length > 1 || others ? `<p>${library.length > 1 ? `<button class="quick">${SPARK}Make a quick mashup</button>` : ''}${others ? '<button class="other">Open another mix</button>' : ''}</p>` : ''}</div>`)
+    const box = make(`<div id="welcome"><b>${library.length ? 'This mix is empty' : 'Start by adding a song on the left'}</b>${library.length ? 'Drag a song from the list into it. The first song sets the tempo.' : 'It is split into vocals, drums, bass, guitar, piano and other. Your files stay on this computer.'}${library.length > 1 || others ? `<p>${library.length > 1 ? `<button class="quick">${SPARK}Make a quick mashup</button>` : ''}${others ? '<button class="other">Open another mix</button>' : ''}</p>` : ''}</div>`)
     box.querySelector<HTMLElement>('.quick')?.addEventListener('click', () => { showScreen(true); queueSave() })
     box.querySelector<HTMLElement>('.other')?.addEventListener('click', event => mixMenu(event.currentTarget as HTMLElement))
     rows.append(box)
@@ -506,7 +510,7 @@ function bindLane(lane: HTMLElement, track: Track, stem: StemKey | null) {
   for (const section of shown) {
     const own = section.part ?? stem, on = own ? section.on[own] : STEMS.some(key => section.on[key]), mark = !!section.part && !stem
     const title = section.part ? `Only ${STEM_LABEL[section.part]}. It plays instead of the original, which comes back when you move or delete this.`
-      : stem ? 'Double-click: turn this stem on or off in this section only' : 'Drag to move, drag the edges to trim. Option + drag makes a copy.'
+      : stem ? 'Double-click: turn this stem on or off in this section only' : 'Drag to move, drag the edges to trim. ' + local('Option + drag makes a copy.')
     const text = section.part ? (mark ? STEM_LABEL[section.part] : 'Pasted') : stem ? (on ? '' : 'off') : caption(track, section)
     const named = stem || section.part ? [] : songParts(song(track.songId)).filter(part => part.end > section.a + 0.05 && part.start < section.b - 0.05)
     const box = make(`<div class="clip ${named.length ? 'named' : ''} ${section.part ? 'part' : ''} ${mark ? 'mark' : ''} ${isPicked(row, section) ? 'sel' : ''} ${on ? '' : 'off'}" data-id="${section.id}" title="${esc(title)}"><span class="cap">${text}</span>${named.length ? '<div class="names"></div>' : ''}<div class="e l"></div><div class="e r"></div></div>`)
@@ -514,7 +518,7 @@ function bindLane(lane: HTMLElement, track: Track, stem: StemKey | null) {
     // Parts of different stems lie above each other in the row of the song.
     if (mark) box.style.cssText = `bottom:${5 + marked.indexOf(section.part!) * tall}px;height:${tall - 1}px`
     box.onmousedown = event => {
-      if (event.button || event.ctrlKey) return
+      if (event.button || (MAC && event.ctrlKey)) return
       event.preventDefault()
       event.stopPropagation()
       const edge = (event.target as Element).classList
@@ -535,7 +539,7 @@ function bindLane(lane: HTMLElement, track: Track, stem: StemKey | null) {
     laneMenu(new DOMRect(event.clientX, event.clientY - 4, 0, 0), track, stem, beat, part)
   }
   lane.onmousedown = event => {
-    if (event.button || event.ctrlKey || (event.target as Element).closest('.clip')) return
+    if (event.button || (MAC && event.ctrlKey) || (event.target as Element).closest('.clip')) return
     if (event.shiftKey) { event.preventDefault(); return selectRange(event, row) }
     select(view.row)
     seek(event)
@@ -551,7 +555,7 @@ function partName(track: Track, section: Section, part: Part) {
   }
   // A drag still moves the whole section, so the part is selected only by a click that did not move.
   name.onmousedown = event => {
-    if (event.button || event.ctrlKey) return event.stopPropagation()
+    if (event.button || (MAC && event.ctrlKey)) return event.stopPropagation()
     if (!event.shiftKey) return
     event.preventDefault()
     event.stopPropagation()
@@ -571,7 +575,7 @@ function selectPart(track: Track, from: number, to: number) {
 // Right-click: the same commands as in the row above, but at the mouse instead of the red line.
 function laneMenu(at: DOMRect, track: Track, stem: StemKey | null, beat: number, part?: Part) {
   const found = targets().length > 0
-  const box = pop(at, `<button class="it" data-do="split" ${found ? '' : 'disabled'}>Split here</button><button class="it" data-do="paste" ${clipboard ? '' : 'disabled'}>Paste here</button><hr><button class="it" data-do="copy" ${found ? '' : 'disabled'}>Copy<span class="k">⌘C</span></button><button class="it" data-do="cut" ${found ? '' : 'disabled'}>Cut<span class="k">⌘X</span></button><button class="it" data-do="twice" ${found ? '' : 'disabled'}>Duplicate<span class="k">D</span></button>${part ? `<hr><button class="it" data-do="part">Rename “${PART_LABEL[part.kind]}”…</button>` : ''}<hr><button class="it bad" data-do="delete" ${found ? '' : 'disabled'}>Delete<span class="k">⌫</span></button>`)
+  const box = pop(at, local(`<button class="it" data-do="split" ${found ? '' : 'disabled'}>Split here</button><button class="it" data-do="paste" ${clipboard ? '' : 'disabled'}>Paste here</button><hr><button class="it" data-do="copy" ${found ? '' : 'disabled'}>Copy<span class="k">⌘C</span></button><button class="it" data-do="cut" ${found ? '' : 'disabled'}>Cut<span class="k">⌘X</span></button><button class="it" data-do="twice" ${found ? '' : 'disabled'}>Duplicate<span class="k">D</span></button>${part ? `<hr><button class="it" data-do="part">Rename “${PART_LABEL[part.kind]}”…</button>` : ''}<hr><button class="it bad" data-do="delete" ${found ? '' : 'disabled'}>Delete<span class="k">⌫</span></button>`))
   const run: Record<string, () => void> = {
     split: () => splitTrack(track, stem, onGrid(beat), 'This is too close to the edge to split'), paste: () => paste(clipboard, onGrid(beat)),
     copy: () => void copy(), cut: cutOut, twice: duplicate, part: () => partMenu(at, track.songId, part!), delete: remove,
@@ -650,7 +654,7 @@ function grab(event: MouseEvent, track: Track, section: Section, stem: StemKey |
   const onMove = (next: MouseEvent) => {
     if (!moved && Math.abs(next.clientX - x) < 3) return
     if (!moved) { moved = true; view.hold = true; begin() }
-    const delta = (next.clientX - x) / view.zoom, step = next.metaKey ? 0 : view.snap
+    const delta = (next.clientX - x) / view.zoom, step = next.metaKey || (!MAC && next.ctrlKey) ? 0 : view.snap
     const snap = (value: number) => { const line = step ? Math.round(value / step) * step : value; return Math.abs(line - value) <= reach() ? line : value }
     if (kind === 'move') {
       const start = magnet(project, track, song(track.songId), from, from.start + delta, step, reach())
@@ -859,7 +863,7 @@ function drawMix() {
   }
   const chosen = targets(), bars = (from: number, to: number) => `bars ${bar(from + 0.01)} to ${bar(to - 0.01)}`
   const say = (head: string, text: string) => void panel.append(make(`<div class="grp"><h3>${esc(head)}</h3><span style="color:var(--soft);max-width:56ch">${esc(text)}</span></div>`))
-  if (view.range) return say(`Selected: ${bars(view.range.from, view.range.to)}, ${chosen.map(target => target.stem ? STEM_LABEL[target.stem] : song(target.track.songId)?.name ?? '').join(', ')}`, 'Copy it with Cmd+C, cut with Cmd+X or remove with Delete. Paste puts it at the red line.')
+  if (view.range) return say(`Selected: ${bars(view.range.from, view.range.to)}, ${chosen.map(target => target.stem ? STEM_LABEL[target.stem] : song(target.track.songId)?.name ?? '').join(', ')}`, local('Copy it with Cmd+C, cut with Cmd+X or remove with Delete. Paste puts it at the red line.'))
   if (chosen.length > 1) return say(`${chosen.length} sections selected`, 'They are copied, moved and deleted together.')
   if (!section) return say('To change only a part of the song', 'Click a section on the track, or right-click it. Shift + drag selects any range.')
   if (section.part) return say(`${STEM_LABEL[section.part]} only, ${bars(section.start, sectionEnd(project, track, section))}`, `It plays instead of the original ${STEM_LABEL[section.part].toLowerCase()} here. Delete it and the original comes back.`)
@@ -954,7 +958,7 @@ function copy(): boolean {
   if (!board) { toast('Nothing plays there'); return false }
   clipboard = board
   const names = [...new Set(list.map(({ track, stem }) => stem ? STEM_LABEL[stem] : song(track.songId)?.name ?? 'song'))]
-  toast(`Copied ${names.join(', ')}. Click where you want it and press Cmd+V.`)
+  toast(`Copied ${names.join(', ')}. ` + local('Click where you want it and press Cmd+V.'))
   drawTools()
   return true
 }
@@ -1106,7 +1110,7 @@ $('#proj').onclick = event => mixMenu(event.currentTarget as HTMLElement)
 $('#new').onclick = newMix
 function askTrash(at: HTMLElement, item: LibrarySong) {
   const here = project.tracks.some(track => track.songId === item.id), others = store.projects.filter(entry => entry !== project && entry.tracks.some(track => track.songId === item.id))
-  const box = pop(at, `<h4>Move “${esc(item.name)}” to the Trash?</h4><p>The separated stems go to the Trash, so you can still get them back. Your original song file is not touched.${here ? ' Its tracks are removed from this mix.' : ''}${others.length ? ` It is also used in ${others.map(entry => '“' + esc(entry.name) + '”').join(', ')}.` : ''}</p><button class="main">Move to Trash</button>`)
+  const box = pop(at, `<h4>Move “${esc(item.name)}” ${local('to the Trash')}?</h4><p>${local('The separated stems go to the Trash')}, so you can still get them back. Your original song file is not touched.${here ? ' Its tracks are removed from this mix.' : ''}${others.length ? ` It is also used in ${others.map(entry => '“' + esc(entry.name) + '”').join(', ')}.` : ''}</p><button class="main">Move to Trash</button>`)
   within(box, '.main').onclick = async () => {
     closePop()
     try {
@@ -1115,7 +1119,7 @@ function askTrash(at: HTMLElement, item: LibrarySong) {
       waves.delete(item.id)
       if (here) change(() => { project.tracks = project.tracks.filter(track => track.songId !== item.id); select(project.tracks[0]?.id ?? '') })
       else draw()
-      toast(item.name + ' is in the Trash')
+      toast(item.name + local(' is in the Trash'))
     } catch (error) { toast(message(error)) }
   }
 }
@@ -1166,7 +1170,7 @@ function songMenu(at: HTMLElement, item: LibrarySong) {
   const detected = measureGrid(item)?.bpm, manual = item.analysis?.manualBpm, grid = songGrid(item)
   const box = pop(at, `<h4>${esc(item.name)}</h4><p>${manual !== undefined ? `You entered ${manual} BPM. ${detected ? `The program measured ${detected.toFixed(1)}.` : ''}` : detected ? `The program measured ${detected.toFixed(1)} BPM.` : 'The program could not find the tempo.'} Enter the REAL tempo of this song only if that is wrong. This does not speed the song up or slow it down.</p>
     <div class="f"><span>Real song BPM</span><span class="step"><button data-x="0.5" title="Half">÷2</button><input type="number" step="0.1" min="20" max="400" value="${grid ? grid.bpm.toFixed(1) : ''}" aria-label="Real song BPM"><button data-x="2" title="Double">×2</button></span></div>
-    <button class="main">Save BPM</button>${manual !== undefined && detected ? `<button class="it" data-do="detected" style="margin-top:6px">Use the measured tempo<span class="k num">${detected.toFixed(1)}</span></button>` : ''}<hr><button class="it" data-do="key">Fix the song key<span class="k">${songKey(item) ? keyName(songKey(item)!) : 'unknown'}</span></button><button class="it" data-do="name">Rename song</button><button class="it" data-do="artist">Change artist</button><button class="it" data-do="again">Find tempo and key again</button><hr><button class="it bad" data-do="trash">Move to Trash…</button>`)
+    <button class="main">Save BPM</button>${manual !== undefined && detected ? `<button class="it" data-do="detected" style="margin-top:6px">Use the measured tempo<span class="k num">${detected.toFixed(1)}</span></button>` : ''}<hr><button class="it" data-do="key">Fix the song key<span class="k">${songKey(item) ? keyName(songKey(item)!) : 'unknown'}</span></button><button class="it" data-do="name">Rename song</button><button class="it" data-do="artist">Change artist</button><button class="it" data-do="again">Find tempo and key again</button><hr><button class="it bad" data-do="trash">${local('Move to Trash…')}</button>`)
   const input = within<HTMLInputElement>(box, 'input')
   const save = async (value: number | null) => {
     closePop()

@@ -94,11 +94,13 @@ export async function readPeaks(path: string) {
 
 // FFmpeg's own mono mix is 3 dB louder, which is enough to change what the networks hear.
 const MONO = 'aresample=44100,aformat=sample_fmts=flt:channel_layouts=stereo,pan=mono|c0=0.5*c0+0.5*c1'
+const END = process.platform === 'win32' ? '.exe' : ''
 // Sends sound from FFmpeg to one of the helpers that listen, and returns its answer.
 async function ask(name: string, model: string | null, sound: string[], failed: string) {
-  const folder = process.env.SHENANIGANZ_STRETCH ? dirname(process.env.SHENANIGANZ_STRETCH) : resolve('media/desktop-build/stretch')
+  const folder = process.env.SHENANIGANZ_STRETCH ? resolve(dirname(process.env.SHENANIGANZ_STRETCH)) : resolve('media/desktop-build/stretch')
   const decode = watch(spawn('ffmpeg', ['-v', 'error', '-nostdin', ...sound, '-f', 'f32le', '-ar', '44100', '-'], { stdio: ['ignore', 'pipe', 'pipe'] }))
-  const listen = watch(spawn(join(folder, name), model ? [join(folder, model)] : [], { stdio: ['pipe', 'pipe', 'pipe'] }))
+  // The model is named without its folder, because a C++ program on Windows cannot read every letter in a path.
+  const listen = watch(spawn(join(folder, name + END), model ? [model] : [], { cwd: folder, stdio: ['pipe', 'pipe', 'pipe'] }))
   if (listen.pid) try { setPriority(listen.pid, constants.priority.PRIORITY_BELOW_NORMAL) } catch {}
   const answer: Buffer[] = []
   let detail = ''
@@ -140,7 +142,7 @@ async function measureKey(files: string[]) {
 
 // Decodes a stem, changes its speed and pitch, and stores it as FLAC.
 async function stretch(source: string, target: string, ratio: number, semitones: number, mode: 'drums' | 'tonal', signal: AbortSignal) {
-  const helper = process.env.SHENANIGANZ_STRETCH || resolve('media/desktop-build/stretch/shenaniganz-stretch')
+  const helper = process.env.SHENANIGANZ_STRETCH || resolve('media/desktop-build/stretch/shenaniganz-stretch' + END)
   const raw = ['-f', 'f32le', '-ac', '2', '-ar', String(DECODE_RATE)], quiet = ['-v', 'error', '-nostdin']
   const decode = watch(spawn('ffmpeg', [...quiet, '-i', source, '-map', '0:a:0', ...raw, '-'], { signal, stdio: ['ignore', 'pipe', 'pipe'] }))
   const change = watch(spawn(helper, [String(ratio), String(semitones), mode], { signal, stdio: ['pipe', 'pipe', 'pipe'] }))

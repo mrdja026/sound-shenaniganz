@@ -9,6 +9,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "platform.h"
 #include "signalsmith-stretch.h"
 
 using Audio = std::vector<float>;

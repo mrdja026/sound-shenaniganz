@@ -2,7 +2,7 @@
 //   shenaniganz-key <key-model.bin>
 //   stdin: 32-bit float at 44.1 kHz, mono, the whole song. stdout: {"key":[24 chances]}, from A major to G# major, then from A minor to G# minor, or null for silence.
 // The network is by Filip Korzeniowski and Gerhard Widmer (madmom, CC BY-NC-SA 4.0: not for commercial use), computed here directly, without Python.
-#include <Accelerate/Accelerate.h>
+#include "platform.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

@@ -14,6 +14,8 @@ $python = 'media/desktop-env/Scripts/python.exe'
 & $python -m pip install demucs==4.0.1 soundfile==0.13.1 librosa==0.10.2.post1 pedalboard==0.9.26 numba==0.68.1 numpy==2.3.5 pyinstaller==6.22.3
 & $python -c "from validate_gpu import ensure_checkpoint, CHECKPOINT; ensure_checkpoint(CHECKPOINT)"
 npm run desktop:processor
+& $python -m pip install ziglang==0.17.1
+npm run native:build
 npm run desktop:installer
 ```
 
