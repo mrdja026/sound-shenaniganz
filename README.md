@@ -4,6 +4,8 @@ Sound Shenaniganz is a local desktop app for separating songs into stems, combin
 
 For the Electron desktop build and installer, see [Desktop builds](docs/desktop.md).
 
+The desktop app opens the [studio screen](docs/studio.md). It needs native helpers that currently build only on a Mac (`npm run native:build`).
+
 ## Build an Apple Silicon DMG
 
 On an Apple Silicon Mac, install Node.js 22 or newer, npm, [uv](https://docs.astral.sh/uv/), and Homebrew FFmpeg (`brew install ffmpeg`). Run the following from the repository root; uv supplies a native Python 3.12 if needed:
@@ -14,6 +16,7 @@ uv venv --python 3.12 media/desktop-env
 uv pip install --python media/desktop-env/bin/python torch==2.6.0 torchaudio==2.6.0 demucs==4.0.1 soundfile==0.13.1 librosa==0.10.2.post1 pedalboard==0.9.26 numba==0.68.1 numpy==2.3.5 pyinstaller==6.22.3
 media/desktop-env/bin/python -c 'from validate_gpu import ensure_checkpoint, CHECKPOINT; ensure_checkpoint(CHECKPOINT)'
 npm run desktop:processor
+npm run native:build
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run desktop:installer -- --arm64
 npm run desktop:test-packaged
 ```

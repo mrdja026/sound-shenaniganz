@@ -31,6 +31,7 @@ uv venv --python 3.12 media/desktop-env
 uv pip install --python media/desktop-env/bin/python torch==2.6.0 torchaudio==2.6.0 demucs==4.0.1 soundfile==0.13.1 librosa==0.10.2.post1 pedalboard==0.9.26 numba==0.68.1 numpy==2.3.5 pyinstaller==6.22.3
 media/desktop-env/bin/python -c 'from validate_gpu import ensure_checkpoint, CHECKPOINT; ensure_checkpoint(CHECKPOINT)'
 npm run desktop:processor
+npm run native:build
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run desktop:installer -- --arm64
 npm run desktop:test-packaged
 ```
