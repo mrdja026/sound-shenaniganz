@@ -6,6 +6,7 @@ import { analysis } from '../server/analysis'
 import { transform } from '../server/transform'
 import { createLibrary } from '../server/library'
 import { createWorkspaces } from '../server/workspaces'
+import { createStudio } from '../server/studio'
 export { stopProcessors } from '../server/python'
 
 const routes = new Map([
@@ -17,10 +18,11 @@ const types: Record<string, string> = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json',
 }
 
-export function startServer(root: string, libraryRoot: string) {
+export function startServer(root: string, libraryRoot: string, trash?: (path: string) => Promise<void>) {
   const base = resolve(root)
   routes.set('/api/library', createLibrary(libraryRoot))
   routes.set('/api/workspaces', createWorkspaces(libraryRoot))
+  routes.set('/api/studio', createStudio(libraryRoot, { trash }))
   const server = createServer(async (req, res) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname
     for (const [prefix, handler] of routes) {

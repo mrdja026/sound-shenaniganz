@@ -38,6 +38,10 @@ async function readBody(req: Connect.IncomingMessage) {
   return Buffer.concat(chunks)
 }
 
+export async function runAnalysis(mode: 'tempo' | 'key', source: string, fallback: boolean): Promise<any> {
+  return stub ? {} : JSON.parse(await analyze(mode, source, fallback))
+}
+
 export const analysis: Connect.NextHandleFunction = async (req, res) => {
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '') ||
       req.headers['x-stem-request'] !== '1' ||

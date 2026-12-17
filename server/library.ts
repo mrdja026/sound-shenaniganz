@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { lock } from 'proper-lockfile'
 import type { Connect } from 'vite'
-import { separationJob } from './separation'
+import { AUDIO_EXTENSIONS, separationJob } from './separation'
 import type { SongAnalysis } from '../app/analysis'
 import { keyByLabel } from '../app/analysis'
 
@@ -324,7 +324,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
         const index = await synchronized(scan)
         const name = input.name.trim().toLowerCase()
         const matches = index.songs.filter(song => song.sourceHash === input.hash || song.name.trim().toLowerCase() === name || song.sourceName?.toLowerCase() === name)
-          .map(song => ({ name: song.name, identical: song.sourceHash === input.hash }))
+          .map(song => ({ name: song.name, identical: song.sourceHash === input.hash && song.stems.some(stem => !stem.missing) }))
         res.setHeader('Content-Type', 'application/json')
         return void res.end(JSON.stringify({ matches }))
       }
@@ -333,7 +333,7 @@ export function createLibrary(root: string, getJob = separationJob): Connect.Nex
         const input = await requestJson(req)
         const job = getJob(save[1])
         if (!job || typeof input.filename !== 'string' || input.filename.length > 255 || !/^[a-f0-9]{64}$/.test(input.hash)) return void res.writeHead(400).end()
-        const source = (await readdir(job)).find(name => /^source\.(wav|mp3|flac)$/.test(name))
+        const source = (await readdir(job)).find(name => AUDIO_EXTENSIONS.some(extension => name === 'source.' + extension))
         if (!source) return void res.writeHead(404).end('Source audio unavailable.')
         const sourcePath = join(job, source)
         const hash = createHash('sha256')
